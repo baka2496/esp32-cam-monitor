@@ -89,11 +89,7 @@ void setup() {
     // Initialize Telegram bot
     telegramInit(secureClient);
 
-    const String bootMessage =
-        String("🟢 ESP32-CAM 監控系統已啟動！\n") + deviceConnectionMessage() + "\n" +
-        (telegramCommandsEnabled() ? "輸入 /start 查看可用指令。"
-                                   : "這台只發通知；要操作請直接跟 Hermes 說（例如「拍一張」「開夜間模式」「給我即時影片」）。");
-    sendMessageWithWebAppTelegram(bootMessage, "📹 開啟即時畫面", streamRemoteViewerUrl());
+    sendMessageWithWebAppTelegram("🟢 監視器已上線", "📹 開啟即時畫面", streamRemoteViewerUrl());
 
     Serial.println("Setup complete!");
 }

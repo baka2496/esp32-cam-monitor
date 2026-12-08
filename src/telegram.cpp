@@ -130,7 +130,7 @@ void sendMessageWithWebAppTelegram(const String& message, const String& buttonTe
     btn["web_app"]["url"] = webAppUrl;
     String keyboard;
     serializeJson(kbDoc, keyboard);
-    deviceRecordTelegram(bot->sendMessageWithInlineKeyboard(CHAT_ID, deviceTag() + "\n" + message, "", keyboard));
+    deviceRecordTelegram(bot->sendMessageWithInlineKeyboard(CHAT_ID, message, "", keyboard));
 }
 
 static String detectionMessage(JsonObjectConst result) {
