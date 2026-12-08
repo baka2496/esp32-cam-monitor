@@ -487,7 +487,8 @@ void deviceRecordMcpPhoto(bool success) {
 }
 
 bool deviceResolution(const char* name, framesize_t& resolution) {
-    if (!name || !strcmp(name, "svga")) resolution = FRAMESIZE_SVGA;
+    if (!name || !strcmp(name, "hd")) resolution = FRAMESIZE_HD;
+    else if (!strcmp(name, "svga")) resolution = FRAMESIZE_SVGA;
     else if (!strcmp(name, "vga")) resolution = FRAMESIZE_VGA;
     else if (!strcmp(name, "xga")) resolution = FRAMESIZE_XGA;
     else if (!strcmp(name, "uxga")) resolution = FRAMESIZE_UXGA;

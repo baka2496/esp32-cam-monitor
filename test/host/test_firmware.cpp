@@ -482,7 +482,7 @@ static void testTelegram() {
     assert(telegramCommand("/detect").find("inference failed")!=std::string::npos);
     auto failed=telegramCommand("/detect_status");
     assert(failed.find("偵測失敗")!=std::string::npos && failed.find("有人分數")==std::string::npos);
-    for(const char* resolution:{"vga","svga","xga","uxga"}) {
+    for(const char* resolution:{"vga","svga","xga","hd","uxga"}) {
         const auto count=telegramRequests.size();
         telegramCommand(String("/photo ")+resolution);
         assert(telegramRequests.size()==count+1);
@@ -593,6 +593,7 @@ static void testStreamLogic() {
     assert(page.find("/stream")!=std::string::npos && page.find("width=device-width")!=std::string::npos);
     assert(page.find("no-referrer")!=std::string::npos);
     assert(page.find("重新連線")!=std::string::npos && page.find("12000")!=std::string::npos); // reconnect button + watchdog
+    assert(page.find("aspect-ratio:16/9")!=std::string::npos && page.find("object-fit:cover")!=std::string::npos);
     assert(!streamActive() && streamTryAcquire() && streamActive() && !streamTryAcquire());
     streamRelease(); assert(!streamActive());
     std::cout<<"stream logic: key check, same-subnet rule, multipart header, links, page and single viewer passed\n";

@@ -136,7 +136,7 @@ void loop() {
         markMonitorRunning(schedulerState);
         Serial.println("Scheduled monitor capture...");
         String error;
-        if (!deviceSendPhoto(FRAMESIZE_SVGA, "定期監控", error)) {
+        if (!deviceSendPhoto(FRAMESIZE_HD, "定期監控", error)) {
             Serial.printf("Scheduled monitor failed: %s\n", error.c_str());
             sendMessageTelegram("❌ 定期監控失敗：" + error);
         }
