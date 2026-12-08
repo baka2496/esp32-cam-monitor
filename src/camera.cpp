@@ -443,10 +443,16 @@ bool cameraStreamFrame(uint8_t*& buffer, size_t& capacity, size_t& length) {
     }
     sensor_t* sensor = esp_camera_sensor_get();
     if (!sensor) return false;
-    if (sensor->status.framesize != size && sensor->set_framesize(sensor, size) != 0) return false;
-    if (g_activeQuality != kStreamJpegQuality) {
+    const bool sizeChanged = sensor->status.framesize != size;
+    if (sizeChanged && sensor->set_framesize(sensor, size) != 0) return false;
+    const bool qualityChanged = g_activeQuality != kStreamJpegQuality;
+    if (qualityChanged) {
         if (sensor->set_quality(sensor, kStreamJpegQuality) != 0) return false;
         g_activeQuality = kStreamJpegQuality;
+    }
+    if (sizeChanged || qualityChanged) {
+        // Drop one buffered frame encoded with the previous resolution/quality.
+        if (camera_fb_t* stale = esp_camera_fb_get()) esp_camera_fb_return(stale);
     }
     camera_fb_t* fb = esp_camera_fb_get();
     if (!fb) return false;

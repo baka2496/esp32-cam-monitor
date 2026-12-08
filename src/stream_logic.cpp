@@ -1,6 +1,9 @@
 #include "stream_logic.h"
 #include "config.h"
 #include <WiFi.h>
+#ifdef ESP32
+#include <esp_wifi.h>
+#endif
 #include <atomic>
 #include <string.h>
 
@@ -16,7 +19,12 @@ std::atomic<bool> viewerActive{false};
 
 bool streamEnabled() { return strlen(STREAM_TOKEN) >= kMinStreamTokenLength; }
 
-void streamPrepareWiFi() { WiFi.setSleep(false); }
+void streamPrepareWiFi() {
+    WiFi.setSleep(false);
+#ifdef ESP32
+    esp_wifi_set_ps(WIFI_PS_NONE);
+#endif
+}
 
 bool streamTryAcquire() {
     bool expected = false;

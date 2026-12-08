@@ -33,6 +33,8 @@ static void connectWiFi() {
     }
 
     if (WiFi.status() == WL_CONNECTED) {
+        // Re-apply after association: Arduino-ESP32 can reset modem sleep across disconnect/begin.
+        streamPrepareWiFi();
         Serial.printf("\nWiFi connected! IP: %s\n", WiFi.localIP().toString().c_str());
     } else {
         Serial.println("\nWiFi connection failed, will retry...");

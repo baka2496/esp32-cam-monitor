@@ -555,8 +555,12 @@ static void testNightCamera() {
     auto fb=capturePhoto(FRAMESIZE_UXGA); assert(fb); esp_camera_fb_return(fb);
     // Photo restores the saved quality and discards buffered stream-quality frames.
     assert(registers["quality"]==cameraSettings().jpegQuality && getCount-getsBeforePhoto>1);
+    const int getsBeforeStreamSwitch=getCount;
     assert(cameraStreamFrame(buffer,capacity,length) && registers["quality"]==kStreamJpegQuality);
+    assert(getCount-getsBeforeStreamSwitch==2); // Discards one stale photo-quality frame before sending.
+    const int getsBeforeSteadyStream=getCount;
     registers["quality"]=-1; assert(cameraStreamFrame(buffer,capacity,length) && registers["quality"]==-1); // no rewrite per frame
+    assert(getCount-getsBeforeSteadyStream==1); // Steady streaming grabs one frame with no extra discard.
     fb=capturePhoto(FRAMESIZE_UXGA); assert(fb); esp_camera_fb_return(fb);  // so the next stream frame must resize
     failResize=true; assert(!cameraStreamFrame(buffer,capacity,length)); failResize=false;
     assert(getCount-gets==returnCount-returns+1); // Only the failed grab had nothing to return.

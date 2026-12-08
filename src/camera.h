@@ -31,10 +31,10 @@ void cameraLightsOff();
 // Default: JPEG mode for Telegram photos.
 bool cameraInit();
 
-constexpr int kMaxManualExposure = 1200;
-// Live view only: smaller frames for slow WiFi (measured ~35KB/frame at 8 -> ~0.6 fps).
+constexpr int kMaxManualExposure = 1200;  // OV2640 AEC lines; one full frame at UXGA.
+// Live view only: smaller frames for slow WiFi (measured ~46.5KB/frame at 8 -> ~29KB at 15).
 // Photos and alerts keep the saved jpeg_quality.
-constexpr int kStreamJpegQuality = 15;  // OV2640 AEC lines; one full frame at UXGA.
+constexpr int kStreamJpegQuality = 15;
 
 struct CameraSettings {
     int brightness = 0;
