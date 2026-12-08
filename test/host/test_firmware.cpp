@@ -710,8 +710,9 @@ static void testHermesMode() {
     const auto kbBefore=telegramKeyboards.size();
     sendMessageWithWebAppTelegram("boot plain", "開啟", "");
     assert(telegramKeyboards.size()==kbBefore); // Empty URL falls back to plain message.
-    sendMessageWithWebAppTelegram("boot with app", "📹 開啟即時畫面", "https://example.ts.net:8443/?key=abc");
+    sendMessageWithWebAppTelegram("🟢 監視器已上線", "📹 開啟即時畫面", "https://example.ts.net:8443/?key=abc");
     assert(telegramKeyboards.size()==kbBefore+1 && telegramKeyboards.back().find("https://example.ts.net:8443/?key=abc")!=std::string::npos);
+    assert(telegramReplies.back()=="🟢 監視器已上線"); // Keep boot notice clean without technical headers.
     assert(snapshot()["telegram_commands"]==false);
     delay(3000);
     // Hermes drives everything over MCP instead.
