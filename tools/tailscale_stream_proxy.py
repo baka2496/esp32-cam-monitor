@@ -189,10 +189,11 @@ def handle_client(client: socket.socket, target_host: str, fallback_ip: str, tar
         if is_recorder:
             # Strip internal marker before forwarding to ESP32.
             request_line = re.sub(rb"[&?]recorder=1", b"", request_line)
-        elif b"/stream" in request_line:
-            # Human viewer requesting live stream: immediately preempt background recorder.
+        else:
+            # ESP32's esp_http_server is single-threaded: preempt the background recorder
+            # on ANY human request (including GET / HTML page), not just /stream.
             if _preempt_recorders():
-                time.sleep(0.4)
+                time.sleep(0.8)
         upstream = resolve_target(target_host, fallback_ip, target_port)
         if is_recorder:
             with _RECORDER_LOCK:
