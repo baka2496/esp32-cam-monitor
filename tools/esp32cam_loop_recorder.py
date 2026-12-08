@@ -124,7 +124,7 @@ def encode_frames_to_mp4(
         "-preset",
         "veryfast",
         "-crf",
-        "28",
+        "20",
         "-pix_fmt",
         "yuv420p",
         "-movflags",
