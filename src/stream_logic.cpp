@@ -10,6 +10,9 @@
 #ifndef STREAM_TOKEN
 #define STREAM_TOKEN ""
 #endif
+#ifndef STREAM_PUBLIC_BASE_URL
+#define STREAM_PUBLIC_BASE_URL ""
+#endif
 
 const char kStreamBoundary[] = "esp32camframe";
 
@@ -55,6 +58,17 @@ String streamBaseUrl() {
 
 String streamViewerUrl() { return streamBaseUrl() + "?key=" + String(STREAM_TOKEN); }
 
+String streamRemoteViewerUrl() {
+    if (!streamEnabled()) return String();
+    const char* raw = STREAM_PUBLIC_BASE_URL;
+    if (!raw || strncmp(raw, "https://", 8) != 0) return String();
+    size_t len = strlen(raw);
+    while (len > 8 && raw[len - 1] == '/') --len;
+    String base;
+    for (size_t i = 0; i < len; ++i) base += raw[i];
+    return base + "/?key=" + String(STREAM_TOKEN);
+}
+
 size_t streamPartHeader(char* out, size_t size, size_t jpegLength) {
     const int written = snprintf(out, size,
         "--%s\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n",
@@ -72,20 +86,25 @@ const char* streamPageHtml() {
 <style>
 html,body{margin:0;background:#111;color:#eee;font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif}
 main{max-width:960px;margin:0 auto;padding:12px 16px}
-h1{font-size:18px;margin:4px 0 10px}
+.bar{display:flex;align-items:center;justify-content:space-between;margin:4px 0 10px}
+h1{font-size:18px;margin:0}
+button{background:#2b2b2b;color:#eee;border:1px solid #444;border-radius:6px;padding:6px 12px;font-size:13px;cursor:pointer}
 img{display:block;width:100%;height:auto;background:#000;border-radius:6px;min-height:180px}
 p{font-size:14px;line-height:1.5;color:#bbb;margin:10px 0 0}
 #s{color:#9fd49f}
 </style></head><body><main>
-<h1>即時影片</h1>
+<div class="bar"><h1>即時影片</h1><button id="r" type="button">🔄 重新連線</button></div>
 <img id="v" alt="即時影片畫面">
 <p id="s">連線中…</p>
-<p>只在同一個 WiFi 能看；同時只能一個裝置觀看。觀看時暫停人物偵測與定期拍照，關掉這個頁面就會恢復。</p>
+<p>同時只能一個裝置觀看；觀看時暫停人物偵測與定期拍照，關掉這個頁面就會恢復。</p>
 </main><script>
-var v=document.getElementById('v'),s=document.getElementById('s');
-function go(){v.src='/stream'+location.search+(location.search?'&':'?')+'t='+Date.now();}
-setInterval(function(){if(v.naturalWidth&&s.textContent==='連線中…')s.textContent='直播中';},1000);
-v.onerror=function(){s.textContent='連線中斷，2 秒後重試（可能有其他裝置正在觀看）';setTimeout(go,2000);};
+var v=document.getElementById('v'),s=document.getElementById('s'),r=document.getElementById('r'),wd=null;
+function arm(){clearTimeout(wd);wd=setTimeout(function(){if(!v.naturalWidth){s.textContent='連線逾時，自動重連中…';go();}},12000);}
+function go(){clearTimeout(wd);s.textContent='連線中…';v.removeAttribute('src');setTimeout(function(){v.src='/stream'+location.search+(location.search?'&':'?')+'t='+Date.now();arm();},150);}
+v.onload=function(){clearTimeout(wd);s.textContent='直播中';};
+setInterval(function(){if(v.naturalWidth&&s.textContent!=='直播中'){clearTimeout(wd);s.textContent='直播中';}},1000);
+v.onerror=function(){clearTimeout(wd);s.textContent='連線中斷，2 秒後重試（可能有其他裝置正在觀看）';setTimeout(go,2000);};
+r.onclick=go;
 go();
 </script></body></html>)html";
 }

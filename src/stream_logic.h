@@ -24,8 +24,9 @@ bool streamTokenMatches(const char* candidate);
 // Addresses are in the same byte order as IPAddress' uint32_t (network order).
 bool streamSameSubnet(uint32_t remote, uint32_t local, uint32_t mask);
 
-String streamBaseUrl();    // http://<ip>:81/ without the key, safe for status output
-String streamViewerUrl();  // full link with ?key=, only sent to the authorized Telegram chat
+String streamBaseUrl();        // http://<ip>:81/ without the key, safe for status output
+String streamViewerUrl();      // full LAN link with ?key=, only sent to the authorized Telegram chat
+String streamRemoteViewerUrl();  // optional HTTPS remote link (e.g. Tailscale Serve) with ?key=
 
 // Writes the multipart part header for one JPEG; returns the header length (0 if it does not fit).
 size_t streamPartHeader(char* out, size_t size, size_t jpegLength);
