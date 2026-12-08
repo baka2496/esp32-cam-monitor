@@ -62,18 +62,120 @@ def pipe(src: socket.socket, dst: socket.socket, done: threading.Event) -> None:
         close_both(src, dst)
 
 
+def read_http_request_line(client: socket.socket, max_bytes: int = 16384) -> bytes | None:
+    """Read the incoming HTTP request header block and return only the request line.
+
+    ESP32's esp_http_server has a strict ~512-byte header limit; browsers plus
+    Tailscale Serve headers (User-Agent, Cookie, Sec-*, Tailscale-User-*) easily
+    exceed it and trigger HTTP 431. The ESP32 stream server only needs the
+    request line (path + ?key=...) and a short Host/Connection header.
+    """
+    client.settimeout(5.0)
+    buf = b""
+    try:
+        while b"\r\n\r\n" not in buf and len(buf) < max_bytes:
+            chunk = client.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+    except OSError:
+        return None
+    finally:
+        client.settimeout(None)
+    end = buf.find(b"\r\n")
+    if end <= 0:
+        return None
+    return buf[:end]
+
+
+def watch_client_close(client: socket.socket, upstream: socket.socket, done: threading.Event) -> None:
+    """Detect browser disconnect without forwarding pipelined/keep-alive requests."""
+    try:
+        while not done.is_set():
+            data = client.recv(1024)
+            if not data:
+                break
+    except OSError:
+        pass
+    finally:
+        done.set()
+        close_both(client, upstream)
+
+
+def forward_response(upstream: socket.socket, client: socket.socket, done: threading.Event) -> None:
+    """Forward HTTP response from ESP32, injecting Connection: close so Tailscale
+    Serve never reuses the socket for a second request, and close promptly once a
+    fixed-length body (like the HTML page) finishes.
+    """
+    buf = b""
+    try:
+        while b"\r\n\r\n" not in buf and len(buf) < 8192 and not done.is_set():
+            chunk = upstream.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        sep = buf.find(b"\r\n\r\n")
+        if sep == -1:
+            if buf:
+                client.sendall(buf)
+            return
+        head = buf[:sep]
+        rest = buf[sep + 4 :]
+        # Inject Connection: close if absent so Go's ReverseProxy opens a fresh socket per request.
+        if b"\r\nconnection:" not in head.lower():
+            head = head + b"\r\nConnection: close"
+        client.sendall(head + b"\r\n\r\n")
+        if rest:
+            client.sendall(rest)
+
+        # If ESP32 gave an explicit Content-Length (HTML/error page), stop right after body finishes.
+        content_length: int | None = None
+        for line in head.split(b"\r\n")[1:]:
+            if line.lower().startswith(b"content-length:"):
+                try:
+                    content_length = int(line.split(b":", 1)[1].strip())
+                except ValueError:
+                    content_length = None
+                break
+
+        sent_body = len(rest)
+        while not done.is_set():
+            if content_length is not None and sent_body >= content_length:
+                break
+            data = upstream.recv(16384)
+            if not data:
+                break
+            client.sendall(data)
+            sent_body += len(data)
+    except OSError:
+        pass
+    finally:
+        done.set()
+        close_both(upstream, client)
+
+
 def handle_client(client: socket.socket, target_host: str, fallback_ip: str, target_port: int) -> None:
     client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     upstream: socket.socket | None = None
     try:
+        request_line = read_http_request_line(client)
+        if not request_line:
+            return
         upstream = resolve_target(target_host, fallback_ip, target_port)
+        minimal_req = (
+            request_line
+            + f"\r\nHost: {fallback_ip}:{target_port}\r\nConnection: close\r\n\r\n".encode("ascii")
+        )
+        upstream.sendall(minimal_req)
         done = threading.Event()
-        t1 = threading.Thread(target=pipe, args=(client, upstream, done), daemon=True)
-        t2 = threading.Thread(target=pipe, args=(upstream, client, done), daemon=True)
+        t1 = threading.Thread(target=watch_client_close, args=(client, upstream, done), daemon=True)
+        t2 = threading.Thread(target=forward_response, args=(upstream, client, done), daemon=True)
         t1.start()
         t2.start()
-        t1.join()
         t2.join()
+        done.set()
+        close_both(upstream, client)
+        t1.join(timeout=1.0)
     except OSError:
         try:
             msg = (
