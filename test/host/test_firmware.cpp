@@ -681,6 +681,7 @@ static void testNightInterfaces() {
 }
 
 static void testHermesMode() {
+    WiFi.sleepEnabled=true; streamPrepareWiFi(); assert(!WiFi.sleepEnabled);  // live view needs WiFi power save off
     String error; state=SchedulerState{}; preferencesData.clear(); assert(deviceControlInit(state));
     WiFiClientSecure client; telegramInit(client);
     assert(telegramCommandsEnabled() && snapshot()["telegram_commands"]==true);

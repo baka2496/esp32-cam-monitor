@@ -16,6 +16,8 @@ std::atomic<bool> viewerActive{false};
 
 bool streamEnabled() { return strlen(STREAM_TOKEN) >= kMinStreamTokenLength; }
 
+void streamPrepareWiFi() { WiFi.setSleep(false); }
+
 bool streamTryAcquire() {
     bool expected = false;
     return viewerActive.compare_exchange_strong(expected, true);

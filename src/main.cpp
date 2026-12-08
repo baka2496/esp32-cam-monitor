@@ -20,6 +20,7 @@ static void connectWiFi() {
 
     Serial.printf("Connecting to WiFi: %s", WIFI_SSID);
     WiFi.mode(WIFI_STA);
+    streamPrepareWiFi();
     WiFi.disconnect(true);
     delay(100);
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
