@@ -545,12 +545,19 @@ static void testNightCamera() {
     assert(cameraStreamFrame(buffer,capacity,length));
     assert(config.pixel_format==PIXFORMAT_JPEG && sensor.status.framesize==FRAMESIZE_VGA);
     assert(length==1541 && capacity==1541 && !memcmp(buffer,pixels,length));
+    assert(registers["quality"]==kStreamJpegQuality && kStreamJpegQuality>cameraSettings().jpegQuality);
     uint8_t* firstBuffer=buffer;
     assert(cameraStreamFrame(buffer,capacity,length) && buffer==firstBuffer && capacity==1541);
     assert(hostCameraMutex.takes>takesBefore && hostCameraMutex.depth==0); // Locked and released.
     failCapture=true; assert(!cameraStreamFrame(buffer,capacity,length)); failCapture=false;
     badFormat=true; assert(!cameraStreamFrame(buffer,capacity,length)); badFormat=false;
+    const int getsBeforePhoto=getCount;
     auto fb=capturePhoto(FRAMESIZE_UXGA); assert(fb); esp_camera_fb_return(fb);
+    // Photo restores the saved quality and discards buffered stream-quality frames.
+    assert(registers["quality"]==cameraSettings().jpegQuality && getCount-getsBeforePhoto>1);
+    assert(cameraStreamFrame(buffer,capacity,length) && registers["quality"]==kStreamJpegQuality);
+    registers["quality"]=-1; assert(cameraStreamFrame(buffer,capacity,length) && registers["quality"]==-1); // no rewrite per frame
+    fb=capturePhoto(FRAMESIZE_UXGA); assert(fb); esp_camera_fb_return(fb);  // so the next stream frame must resize
     failResize=true; assert(!cameraStreamFrame(buffer,capacity,length)); failResize=false;
     assert(getCount-gets==returnCount-returns+1); // Only the failed grab had nothing to return.
     hasPsram=false; g_cameraReady=false;
@@ -560,7 +567,7 @@ static void testNightCamera() {
     // Photos still work right after streaming, at their own resolution.
     fb=capturePhoto(FRAMESIZE_UXGA); assert(fb && fb->width==1600); esp_camera_fb_return(fb);
     assert(hostCameraMutex.depth==0 && hostCameraMutex.maxDepth>=2); // Nested entries use the recursive lock.
-    std::cout<<"night camera: 128x gain, manual exposure bounds, locked live frames and photo after stream passed\n";
+    std::cout<<"night camera: 128x gain, manual exposure bounds, locked live frames, stream-only quality and photo after stream passed\n";
 }
 
 static void testStreamLogic() {

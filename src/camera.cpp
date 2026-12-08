@@ -34,6 +34,7 @@ static pixformat_t g_currentFormat = PIXFORMAT_JPEG;
 static int g_initFailStreak = 0;
 static CameraSettings g_settings;
 static bool g_settingsChanged = true;
+static int g_activeQuality = -1;  // JPEG quality last written to the sensor
 static int g_lastJpegLevels[3] = {};
 static bool g_haveJpegLevels = false;
 
@@ -47,6 +48,7 @@ static bool applyCameraSettings(const CameraSettings& settings) {
     err |= sensor->set_ae_level(sensor, settings.exposureLevel);
     err |= sensor->set_gainceiling(sensor, (gainceiling_t)settings.gainCeiling);
     err |= sensor->set_quality(sensor, settings.jpegQuality);
+    g_activeQuality = settings.jpegQuality;
     err |= sensor->set_aec2(sensor, 1);
     const bool autoExposure = settings.manualExposure == 0;
     err |= sensor->set_exposure_ctrl(sensor, autoExposure ? 1 : 0);
@@ -278,8 +280,19 @@ camera_fb_t* capturePhoto(framesize_t frameSize) {
         return nullptr;
     }
 
+    // After live view the sensor still encodes at the stream quality; restore the saved one
+    // and settle so buffered stream-quality frames are discarded.
+    const bool qualityChanged = g_activeQuality != g_settings.jpegQuality;
+    if (qualityChanged) {
+        if (sensor->set_quality(sensor, g_settings.jpegQuality) != 0) {
+            Serial.println("Failed to restore photo quality");
+            return nullptr;
+        }
+        g_activeQuality = g_settings.jpegQuality;
+    }
+
     // Fixed waits left the first image dark; wait for measured brightness/color convergence.
-    const bool needsSettle = needReinit || sizeChanged || g_settingsChanged;
+    const bool needsSettle = needReinit || sizeChanged || qualityChanged || g_settingsChanged;
     const int discardCount = 3;
     const int discardDelayMs = 80;
     const int settleMs = 50;
@@ -431,6 +444,10 @@ bool cameraStreamFrame(uint8_t*& buffer, size_t& capacity, size_t& length) {
     sensor_t* sensor = esp_camera_sensor_get();
     if (!sensor) return false;
     if (sensor->status.framesize != size && sensor->set_framesize(sensor, size) != 0) return false;
+    if (g_activeQuality != kStreamJpegQuality) {
+        if (sensor->set_quality(sensor, kStreamJpegQuality) != 0) return false;
+        g_activeQuality = kStreamJpegQuality;
+    }
     camera_fb_t* fb = esp_camera_fb_get();
     if (!fb) return false;
     bool ok = fb->format == PIXFORMAT_JPEG && fb->len > 0;
