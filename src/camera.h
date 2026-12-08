@@ -21,8 +21,20 @@
 #define HREF_GPIO_NUM  23
 #define PCLK_GPIO_NUM  22
 
+// On-board lights: white flash LED (active high) and red status LED (active low).
+#define FLASH_LED_GPIO 4
+#define RED_LED_GPIO  33
+
+// Drive both on-board LEDs off. Call first in setup(): a floating flash pin can glow.
+void cameraLightsOff();
+
 // Default: JPEG mode for Telegram photos.
 bool cameraInit();
+
+constexpr int kMaxManualExposure = 1200;  // OV2640 AEC lines; one full frame at UXGA.
+// Live view only: smaller frames for slow WiFi (measured ~46.5KB/frame at 8 -> ~29KB at 15).
+// Photos and alerts keep the saved jpeg_quality.
+constexpr int kStreamJpegQuality = 15;
 
 struct CameraSettings {
     int brightness = 0;
@@ -31,11 +43,16 @@ struct CameraSettings {
     int exposureLevel = 1;
     int gainCeiling = GAINCEILING_16X;
     int jpegQuality = 8;
+    int manualExposure = 0;  // 0 = automatic exposure; 1..1200 = fixed exposure lines.
 };
 
 CameraSettings cameraSettings();
-// Automatic exposure, gain and white balance remain enabled in every mode.
+// Gain and white balance stay automatic; exposure is automatic unless manualExposure > 0.
 bool cameraSetSettings(const CameraSettings& settings);
+
+// Copy one live JPEG frame (VGA, CIF without PSRAM) into a caller-owned growable buffer.
+// Safe to call from the stream task: every camera entry point shares one recursive lock.
+bool cameraStreamFrame(uint8_t*& buffer, size_t& capacity, size_t& length);
 
 // Capture JPEG at the requested frame size (camera must be in JPEG mode).
 camera_fb_t* capturePhoto(framesize_t frameSize);

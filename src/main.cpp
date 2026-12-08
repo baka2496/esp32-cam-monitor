@@ -9,6 +9,8 @@
 #include "mcp_server.h"
 #include "device_control.h"
 #include "device_identity.h"
+#include "stream_logic.h"
+#include "stream_server.h"
 
 static WiFiClientSecure secureClient;
 static SchedulerState schedulerState;
@@ -18,6 +20,7 @@ static void connectWiFi() {
 
     Serial.printf("Connecting to WiFi: %s", WIFI_SSID);
     WiFi.mode(WIFI_STA);
+    streamPrepareWiFi();
     WiFi.disconnect(true);
     delay(100);
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
@@ -30,6 +33,8 @@ static void connectWiFi() {
     }
 
     if (WiFi.status() == WL_CONNECTED) {
+        // Re-apply after association: Arduino-ESP32 can reset modem sleep across disconnect/begin.
+        streamPrepareWiFi();
         Serial.printf("\nWiFi connected! IP: %s\n", WiFi.localIP().toString().c_str());
     } else {
         Serial.println("\nWiFi connection failed, will retry...");
@@ -37,6 +42,8 @@ static void connectWiFi() {
 }
 
 void setup() {
+    // First thing: the flash and red LEDs must never light up (covert placement).
+    cameraLightsOff();
     Serial.begin(115200);
     Serial.println("\n\n=== ESP32-CAM Remote Monitor ===");
 
@@ -59,6 +66,7 @@ void setup() {
     // Connect to WiFi
     connectWiFi();
     mcpInit();
+    streamInit();
     Serial.println(deviceTag());
     Serial.println(deviceConnectionMessage());
 
@@ -82,8 +90,9 @@ void setup() {
     telegramInit(secureClient);
 
     sendMessageTelegram(
-        String("🟢 ESP32-CAM 監控系統已啟動！\n") + deviceConnectionMessage() + "\n"
-        "輸入 /start 查看可用指令。");
+        String("🟢 ESP32-CAM 監控系統已啟動！\n") + deviceConnectionMessage() + "\n" +
+        (telegramCommandsEnabled() ? "輸入 /start 查看可用指令。"
+                                   : "這台只發通知；要操作請直接跟 Hermes 說（例如「拍一張」「開夜間模式」「給我即時影片」）。"));
 
     Serial.println("Setup complete!");
 }
@@ -117,7 +126,12 @@ void loop() {
     }
 
     // Periodic monitoring: capture and send photo
-    if (!heavyJobRan && shouldRunMonitor(schedulerState)) {
+    if (!heavyJobRan && shouldRunMonitor(schedulerState) && streamActive()) {
+        // Re-sizing the sensor for a photo would freeze the live view for seconds.
+        markMonitorRunning(schedulerState);
+        Serial.println("Live stream active; scheduled monitor photo skipped");
+        markMonitorDone(schedulerState);
+    } else if (!heavyJobRan && shouldRunMonitor(schedulerState)) {
         markMonitorRunning(schedulerState);
         Serial.println("Scheduled monitor capture...");
         String error;

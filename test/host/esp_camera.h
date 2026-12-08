@@ -3,7 +3,8 @@
 enum pixformat_t { PIXFORMAT_JPEG, PIXFORMAT_GRAYSCALE };
 enum framesize_t { FRAMESIZE_96X96, FRAMESIZE_QQVGA, FRAMESIZE_QVGA, FRAMESIZE_CIF,
                   FRAMESIZE_VGA, FRAMESIZE_SVGA, FRAMESIZE_XGA, FRAMESIZE_UXGA };
-enum gainceiling_t { GAINCEILING_2X, GAINCEILING_4X, GAINCEILING_8X, GAINCEILING_16X, GAINCEILING_32X };
+enum gainceiling_t { GAINCEILING_2X, GAINCEILING_4X, GAINCEILING_8X, GAINCEILING_16X, GAINCEILING_32X,
+                     GAINCEILING_64X, GAINCEILING_128X };
 constexpr int LEDC_CHANNEL_0=0, LEDC_TIMER_0=0, CAMERA_GRAB_LATEST=0;
 constexpr int CAMERA_FB_IN_PSRAM=0, CAMERA_FB_IN_DRAM=1, ESP_OK=0;
 using esp_err_t = int;
@@ -23,6 +24,7 @@ struct sensor_t {
     int (*set_exposure_ctrl)(sensor_t*,int), (*set_gain_ctrl)(sensor_t*,int), (*set_whitebal)(sensor_t*,int);
     int (*set_awb_gain)(sensor_t*,int), (*set_wb_mode)(sensor_t*,int), (*set_bpc)(sensor_t*,int);
     int (*set_wpc)(sensor_t*,int), (*set_raw_gma)(sensor_t*,int), (*set_lenc)(sensor_t*,int);
+    int (*set_aec_value)(sensor_t*,int);
     int (*set_gainceiling)(sensor_t*,gainceiling_t);
 };
 sensor_t* esp_camera_sensor_get();

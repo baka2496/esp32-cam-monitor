@@ -3,7 +3,12 @@
 #include "scheduler.h"
 #include "device_control.h"
 #include "device_identity.h"
+#include "stream_logic.h"
 #include <ArduinoJson.h>
+
+#ifndef TELEGRAM_COMMANDS
+#define TELEGRAM_COMMANDS 1
+#endif
 
 static UniversalTelegramBot* bot = nullptr;
 static unsigned long lastBotCheck = 0;
@@ -26,6 +31,8 @@ static bool writeTelegram(WiFiClientSecure& client, const uint8_t* data, size_t 
     }
     return length == 0;
 }
+
+bool telegramCommandsEnabled() { return TELEGRAM_COMMANDS; }
 
 void telegramInit(WiFiClientSecure& client) {
     bot = new UniversalTelegramBot(BOT_TOKEN, client);
@@ -134,11 +141,17 @@ static String buildStatusMessage(const SchedulerState& state) {
     msg += "冷卻剩餘：" + String(doc["alert_cooldown_remaining_sec"].as<unsigned long>()) + " 秒\n";
     msg += "傳送失敗後重試間隔：" + String(doc["alert_retry_cooldown_sec"].as<int>());
     msg += " 秒，剩餘 " + String(doc["alert_retry_remaining_sec"].as<unsigned long>()) + " 秒\n";
-    msg += "\n相機：曝光／增益／白平衡皆自動\n";
+    const String mode = doc["camera_mode"].as<const char*>();
+    msg += "\n相機模式：" + String(mode == "night" ? "夜間" : mode == "day" ? "白天" : "自訂");
+    msg += "；曝光：" + String((doc["automatic_exposure"] | false) ? String("自動") :
+                               "手動 " + String(doc["manual_exposure"].as<int>()));
+    msg += "；增益／白平衡自動；板載燈號強制關閉\n";
     msg += "亮度 " + String(doc["brightness"].as<int>()) + "；對比 " + String(doc["contrast"].as<int>());
     msg += "；飽和度 " + String(doc["saturation"].as<int>()) + "\n";
     msg += "曝光補償 " + String(doc["exposure_level"].as<int>()) + "；增益上限代碼 " + String(doc["gain_ceiling"].as<int>());
     msg += "；JPEG 品質 " + String(doc["jpeg_quality"].as<int>()) + "\n";
+    msg += "即時影片：" + String(!(doc["stream_enabled"] | false) ? "未啟用（config.h 未設定 STREAM_TOKEN）" :
+                                 (doc["stream_active"] | false) ? "有人正在觀看" : "可用，輸入 /live 取得連結") + "\n";
     msg += "\nWiFi 訊號：" + String(doc["wifi_rssi_dbm"].as<int>()) + " dBm\n";
     msg += "剩餘記憶體：" + String(doc["free_heap_bytes"].as<unsigned long>()) + " bytes\n";
     msg += "PSRAM：" + String((doc["psram"] | false) ? "可用" : "無");
@@ -169,8 +182,12 @@ static String buildStatusMessage(const SchedulerState& state) {
 static String buildHelpMessage() {
     return "=== ESP32-CAM 監控機器人 ===\n"
         "/photo [vga|svga|xga|uxga]－拍照傳回，預設 svga\n"
+        "/live－取得即時影片連結（同一個 WiFi 才能看）\n"
+        "/night－夜間模式：曝光補償 +2、增益上限 128 倍\n"
+        "/day－白天模式：曝光補償 +1、增益上限 16 倍\n"
         "/camera <JSON>－調畫質，例如 /camera {\"exposure_level\":1,\"jpeg_quality\":8}\n"
-        "可調 brightness、contrast、saturation、exposure_level（-2～2）、gain_ceiling（0～4）、jpeg_quality（8～20）\n"
+        "可調 brightness、contrast、saturation、exposure_level（-2～2）、gain_ceiling（0～6，6＝128 倍）、"
+        "jpeg_quality（8～20）、manual_exposure（0＝自動，1～1200＝固定曝光）\n"
         "/monitor_on、/monitor_off－定期拍照開關\n"
         "/monitor_interval <秒>－監控間隔\n"
         "/ai_on、/ai_off－定期人物偵測開關\n"
@@ -218,6 +235,23 @@ static void handleCommand(const String& text, SchedulerState& state) {
         deviceDetectionStatus(result.to<JsonObject>());
         sendMessageTelegram(detectionMessage(result.as<JsonObjectConst>())); return;
     }
+    if (command == "/live") {
+        if (argument.length()) { sendMessageTelegram("❌ /live 不接受參數。"); return; }
+        if (!streamEnabled()) {
+            sendMessageTelegram("❌ 即時影片未啟用：請在 config.h 設定 STREAM_TOKEN（至少 16 字元）後重新燒錄。");
+            return;
+        }
+        sendMessageTelegram(String("📹 即時影片（同一個 WiFi 才能開）：\n") + streamViewerUrl() +
+            "\n\n連結含觀看密碼，請勿轉傳。同時只能一個裝置看；觀看時暫停人物偵測與定期拍照。" +
+            (streamActive() ? "\n⚠️ 目前已有裝置正在觀看。" : ""));
+        return;
+    }
+    if (command == "/night" || command == "/day") {
+        if (argument.length()) { sendMessageTelegram("❌ " + command + " 不接受參數。"); return; }
+        JsonDocument args;
+        args["preset"] = command == "/night" ? "night" : "day";
+        configureTelegram("camera", args.as<JsonObjectConst>(), state); return;
+    }
     if (command == "/camera" || command == "/monitor" || command == "/detect_config") {
         JsonDocument args;
         if (deserializeJson(args, argument, DeserializationOption::NestingLimit(2)) || !args.is<JsonObject>()) {
@@ -250,8 +284,9 @@ static void handleCommand(const String& text, SchedulerState& state) {
         if (!deviceActionReady(error)) { sendMessageTelegram(error); return; }
         if (command == "/photo") {
             if (!deviceSendPhoto(resolution, "手動拍照", error)) sendMessageTelegram("❌ " + error);
+        } else if (!deviceDetect(error) && streamActive()) {
+            sendMessageTelegram("❌ " + error);  // No new result: do not show the previous one.
         } else {
-            deviceDetect(error);
             JsonDocument result;
             deviceDetectionStatus(result.to<JsonObject>());
             sendMessageTelegram(detectionMessage(result.as<JsonObjectConst>()));
@@ -262,7 +297,9 @@ static void handleCommand(const String& text, SchedulerState& state) {
 }
 
 bool handleTelegramMessages(SchedulerState& state) {
-    if (!bot) return false;
+    // TELEGRAM_COMMANDS 0: the bot is shared with Hermes, which owns getUpdates;
+    // polling here too would steal its messages, so only send.
+    if (!bot || !telegramCommandsEnabled()) return false;
     if (nextMessage >= queuedMessages) {
         if (millis() - lastBotCheck < BOT_CHECK_INTERVAL) return false;
         lastBotCheck = millis();

@@ -75,7 +75,7 @@ async def check(url):
                 assert delivered_status.structured_content["health"]["telegram"]["success"]
                 off = await session.call_tool("monitor_configure", {"monitor_enabled": False})
                 assert not off.is_error and not off.structured_content["monitor_enabled"]
-                print("Official MCP SDK: initialize, all 8 tools, persisted settings, scores, health, Telegram delivery and full image round-trip passed")
+                print("Official MCP SDK: initialize, all 9 tools, persisted settings, scores, health, Telegram delivery and full image round-trip passed")
 
 
 def main():

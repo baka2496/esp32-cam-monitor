@@ -42,5 +42,7 @@ struct WiFiMock {
     IPAddress localIP() { return IPAddress(0xc0a80232); }
     IPAddress subnetMask() { return IPAddress(0xffffff00); }
     int RSSI() { return -55; }
+    bool sleepEnabled=true;  // ESP32 Arduino default: modem power save on
+    bool setSleep(bool enable) { sleepEnabled=enable; return true; }
 };
 inline WiFiMock WiFi;

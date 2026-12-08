@@ -3,6 +3,7 @@
 #include "scheduler.h"
 #include "device_control.h"
 #include "device_identity.h"
+#include "stream_logic.h"
 #include <ArduinoJson.h>
 #include <ESPmDNS.h>
 #include <WiFi.h>
@@ -23,14 +24,15 @@ constexpr size_t maxBody = 2048;
 constexpr unsigned long requestTimeoutMs = 1500;
 
 const char toolsJson[] = R"json([
- {"name":"camera_status","description":"Read all shared settings, free memory, WiFi, latest detection and operation health. Automatic exposure, gain and white balance are always enabled.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
+ {"name":"camera_status","description":"Read all shared settings, camera mode (day/night/custom), live-view state, free memory, WiFi, latest detection and operation health. Gain and white balance are automatic; exposure is automatic unless manual_exposure > 0. On-board LEDs are always forced off.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
  {"name":"camera_capture","description":"Take a fresh JPEG and return it as an MCP image, without sending it to Telegram. Wait at least 3 seconds between actions. Without PSRAM, resolution falls back to CIF.","inputSchema":{"type":"object","properties":{"resolution":{"type":"string","enum":["vga","svga","xga","uxga"],"default":"svga"}},"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}},
- {"name":"camera_configure","description":"Update and automatically save image settings across reboot. Exposure, gain and white balance stay automatic. jpeg_quality: smaller is clearer but larger; gain_ceiling: 0=2x,1=4x,2=8x,3=16x,4=32x (more noise). Wait 3 seconds between actions.","inputSchema":{"type":"object","properties":{"brightness":{"type":"integer","minimum":-2,"maximum":2},"contrast":{"type":"integer","minimum":-2,"maximum":2},"saturation":{"type":"integer","minimum":-2,"maximum":2},"exposure_level":{"type":"integer","minimum":-2,"maximum":2},"gain_ceiling":{"type":"integer","minimum":0,"maximum":4},"jpeg_quality":{"type":"integer","minimum":8,"maximum":20}},"minProperties":1,"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
+ {"name":"camera_configure","description":"Update and automatically save image settings across reboot. preset night = exposure_level 2 + gain_ceiling 6 (128x) + automatic exposure; preset day = exposure_level 1 + gain_ceiling 3 (16x) + automatic exposure; a preset must be the only argument. gain_ceiling: 0=2x,1=4x,2=8x,3=16x,4=32x,5=64x,6=128x (more noise). manual_exposure: 0 = automatic, 1..1200 = fixed exposure lines. jpeg_quality: smaller is clearer but larger. Wait 3 seconds between actions.","inputSchema":{"type":"object","properties":{"preset":{"type":"string","enum":["night","day"]},"brightness":{"type":"integer","minimum":-2,"maximum":2},"contrast":{"type":"integer","minimum":-2,"maximum":2},"saturation":{"type":"integer","minimum":-2,"maximum":2},"exposure_level":{"type":"integer","minimum":-2,"maximum":2},"gain_ceiling":{"type":"integer","minimum":0,"maximum":6},"jpeg_quality":{"type":"integer","minimum":8,"maximum":20},"manual_exposure":{"type":"integer","minimum":0,"maximum":1200}},"minProperties":1,"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
  {"name":"monitor_configure","description":"Enable/disable periodic Telegram photos or local person detection; intervals 3..86400 seconds. Automatically saved, including enabled switches, and restored on reboot. Wait 3 seconds between actions.","inputSchema":{"type":"object","properties":{"monitor_enabled":{"type":"boolean"},"ai_enabled":{"type":"boolean"},"monitor_interval_sec":{"type":"integer","minimum":3,"maximum":86400},"ai_interval_sec":{"type":"integer","minimum":3,"maximum":86400}},"minProperties":1,"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":true}},
  {"name":"detection_run","description":"Run local person detection once and return success, person/no-person scores, decision, duration and uptime. Does not enable periodic AI or send an alert. Failure is distinct from no person. Wait 3 seconds between actions.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}},
  {"name":"detection_status","description":"Read the latest detection attempt, scores, decision, duration, completion uptime and error. No new inference. Results clear on reboot; available=false before the first run.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
  {"name":"detection_configure","description":"Update and automatically save person score thresholds (0..1) and alert cooldown seconds (0..86400, 0 disables cooldown). Shared with Telegram and scheduled AI. Wait 3 seconds between actions.","inputSchema":{"type":"object","properties":{"person_min_score":{"type":"number","minimum":0,"maximum":1},"person_score_margin":{"type":"number","minimum":0,"maximum":1},"alert_cooldown_sec":{"type":"integer","minimum":0,"maximum":86400}},"minProperties":1,"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
- {"name":"camera_send_telegram","description":"Take one fresh photo and send it to the original authorized Telegram chat. Returns delivery status, not image content. resolution defaults to svga; without PSRAM falls back to CIF. Wait 3 seconds between actions.","inputSchema":{"type":"object","properties":{"resolution":{"type":"string","enum":["vga","svga","xga","uxga"],"default":"svga"}},"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":true}}
+ {"name":"camera_send_telegram","description":"Take one fresh photo and send it to the original authorized Telegram chat. Returns delivery status, not image content. resolution defaults to svga; without PSRAM falls back to CIF. Wait 3 seconds between actions.","inputSchema":{"type":"object","properties":{"resolution":{"type":"string","enum":["vga","svga","xga","uxga"],"default":"svga"}},"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":true}},
+ {"name":"live_view_link","description":"Get the LAN live-video link (MJPEG, about 10 fps VGA) including its private viewing key, for the owner to open in a phone browser on the same WiFi. Share it only with the owner. One viewer at a time; while someone watches, scheduled photos and person detection pause and detection_run fails. Read-only; does not start streaming.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}
 ])json";
 
 bool writeAll(WiFiClient& client, const char* data, size_t length) {
@@ -95,6 +97,16 @@ void addStatus(JsonDocument& reply, const SchedulerState& state) {
 
 void addDetection(JsonDocument& reply) {
     deviceDetectionStatus(reply["result"]["structuredContent"].to<JsonObject>());
+    addStructuredText(reply);
+}
+
+void addLiveLink(JsonDocument& reply) {
+    if (!streamEnabled()) { toolError(reply, "Live video is disabled: set STREAM_TOKEN (16+ characters) in config.h and reflash"); return; }
+    JsonObject result = reply["result"]["structuredContent"].to<JsonObject>();
+    deviceIdentityStatus(result);
+    result["url"] = streamViewerUrl();
+    result["viewer_active"] = streamActive();
+    result["same_wifi_only"] = true;
     addStructuredText(reply);
 }
 
@@ -267,6 +279,7 @@ bool callTool(WiFiClient& client, JsonDocument& reply, JsonObjectConst params, S
     if (!validateArguments(name, args)) { rpcError(reply, -32602, "Unknown tool or invalid arguments; see tools/list"); return false; }
     if (!strcmp(name, "camera_status")) { addStatus(reply, state); return false; }
     if (!strcmp(name, "detection_status")) { addDetection(reply); return false; }
+    if (!strcmp(name, "live_view_link")) { addLiveLink(reply); return false; }
     String error;
     if (!deviceActionReady(error)) { toolError(reply, error.c_str()); return false; }
     // Count from completion so long captures cannot bypass the cooldown.
@@ -283,8 +296,11 @@ bool callTool(WiFiClient& client, JsonDocument& reply, JsonObjectConst params, S
         } else toolError(reply, error.c_str());
     } else if (!strcmp(name, "detection_run")) {
         const bool success = deviceDetect(error);
-        addDetection(reply);
-        if (!success) reply["result"]["isError"] = true;
+        if (!success && streamActive()) toolError(reply, error.c_str());  // paused, no new result
+        else {
+            addDetection(reply);
+            if (!success) reply["result"]["isError"] = true;
+        }
     } else {
         const char* group = !strcmp(name, "camera_configure") ? "camera" :
                             !strcmp(name, "monitor_configure") ? "monitor" : "detection";

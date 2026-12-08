@@ -2,6 +2,7 @@
 #include "ai_monitor.h"
 #include "telegram.h"
 #include "device_identity.h"
+#include "stream_logic.h"
 #include <Preferences.h>
 #include <WiFi.h>
 #include <math.h>
@@ -19,8 +20,11 @@
 
 namespace {
 constexpr size_t kSettingsBytes = 1024;
+// v1 had six camera fields; v2 adds manual_exposure. v1 blobs load with automatic exposure.
+constexpr int kSettingsVersion = 2;
 constexpr unsigned long kActionIntervalMs = 3000;
 constexpr unsigned long kAlertRetryMs = 30000;
+const char kStreamBusy[] = "即時影片觀看中，人物偵測暫停；關閉直播畫面後再試";
 struct Settings {
     CameraSettings camera;
     bool monitorEnabled = false;
@@ -109,9 +113,35 @@ bool score(JsonVariantConst value, float& output) {
     return true;
 }
 
+// Presets only touch light-gathering fields; colour and JPEG choices are kept.
+void applyPreset(bool night, CameraSettings& camera) {
+    camera.exposureLevel = night ? 2 : 1;
+    camera.gainCeiling = night ? GAINCEILING_128X : GAINCEILING_16X;
+    camera.manualExposure = 0;
+}
+
+const char* cameraMode(const CameraSettings& camera) {
+    CameraSettings preset = camera;
+    applyPreset(true, preset);
+    if (preset.exposureLevel == camera.exposureLevel && preset.gainCeiling == camera.gainCeiling &&
+        preset.manualExposure == camera.manualExposure) return "night";
+    applyPreset(false, preset);
+    if (preset.exposureLevel == camera.exposureLevel && preset.gainCeiling == camera.gainCeiling &&
+        preset.manualExposure == camera.manualExposure) return "day";
+    return "custom";
+}
+
 bool cameraPatch(JsonObjectConst args, Settings& value) {
     for (JsonPairConst field : args) {
         const char* key = field.key().c_str();
+        if (!strcmp(key, "preset")) {
+            // A preset is a whole mode switch; mixing it with fields would be order-dependent.
+            if (args.size() != 1 || !field.value().is<const char*>()) return false;
+            const char* name = field.value().as<const char*>();
+            if (strcmp(name, "night") && strcmp(name, "day")) return false;
+            applyPreset(!strcmp(name, "night"), value.camera);
+            continue;
+        }
         int* target = nullptr;
         int minimum = -2, maximum = 2;
         if (!strcmp(key, "brightness")) target = &value.camera.brightness;
@@ -120,10 +150,13 @@ bool cameraPatch(JsonObjectConst args, Settings& value) {
         else if (!strcmp(key, "exposure_level")) target = &value.camera.exposureLevel;
         else if (!strcmp(key, "gain_ceiling")) {
             target = &value.camera.gainCeiling;
-            minimum = 0; maximum = 4;
+            minimum = 0; maximum = GAINCEILING_128X;
         } else if (!strcmp(key, "jpeg_quality")) {
             target = &value.camera.jpegQuality;
             minimum = 8; maximum = 20;
+        } else if (!strcmp(key, "manual_exposure")) {
+            target = &value.camera.manualExposure;
+            minimum = 0; maximum = kMaxManualExposure;
         }
         if (!target || !integer(field.value(), minimum, maximum, *target)) return false;
     }
@@ -171,7 +204,7 @@ bool patch(const char* group, JsonObjectConst args, Settings& value) {
 }
 
 void settingsJson(JsonObject data, const Settings& value) {
-    data["version"] = 1;
+    data["version"] = kSettingsVersion;
     JsonObject camera = data["camera"].to<JsonObject>();
     camera["brightness"] = value.camera.brightness;
     camera["contrast"] = value.camera.contrast;
@@ -179,6 +212,7 @@ void settingsJson(JsonObject data, const Settings& value) {
     camera["exposure_level"] = value.camera.exposureLevel;
     camera["gain_ceiling"] = value.camera.gainCeiling;
     camera["jpeg_quality"] = value.camera.jpegQuality;
+    camera["manual_exposure"] = value.camera.manualExposure;
     JsonObject monitor = data["monitor"].to<JsonObject>();
     monitor["monitor_enabled"] = value.monitorEnabled;
     monitor["ai_enabled"] = value.aiEnabled;
@@ -193,7 +227,8 @@ void settingsJson(JsonObject data, const Settings& value) {
 bool cameraEqual(const CameraSettings& a, const CameraSettings& b) {
     return a.brightness == b.brightness && a.contrast == b.contrast &&
         a.saturation == b.saturation && a.exposureLevel == b.exposureLevel &&
-        a.gainCeiling == b.gainCeiling && a.jpegQuality == b.jpegQuality;
+        a.gainCeiling == b.gainCeiling && a.jpegQuality == b.jpegQuality &&
+        a.manualExposure == b.manualExposure;
 }
 
 bool equal(const Settings& a, const Settings& b) {
@@ -290,8 +325,10 @@ bool deviceControlInit(SchedulerState& state) {
     JsonObjectConst camera = root["camera"].as<JsonObjectConst>();
     JsonObjectConst monitor = root["monitor"].as<JsonObjectConst>();
     JsonObjectConst detection = root["detection"].as<JsonObjectConst>();
-    if (root.size() != 4 || root["version"].is<bool>() || !root["version"].is<int>() ||
-        root["version"].as<int>() != 1 || camera.size() != 6 || monitor.size() != 4 ||
+    const int version = root["version"].is<bool>() || !root["version"].is<int>() ? 0 : root["version"].as<int>();
+    const size_t cameraFields = version == 1 ? 6 : 7;
+    if (root.size() != 4 || (version != 1 && version != kSettingsVersion) ||
+        camera.size() != cameraFields || camera["preset"].is<const char*>() || monitor.size() != 4 ||
         detection.size() != 3 || !patch("camera", camera, loaded) ||
         !patch("monitor", monitor, loaded) || !patch("detection", detection, loaded)) {
         settingsError = "保存設定格式無效，目前使用預設值";
@@ -362,9 +399,17 @@ void deviceDetectionStatus(JsonObject data) {
 void deviceStatus(JsonObject data, const SchedulerState& state) {
     deviceIdentityStatus(data);
     const CameraSettings value = cameraSettings();
-    data["automatic_exposure"] = true;
+    data["camera_mode"] = cameraMode(value);
+    data["automatic_exposure"] = value.manualExposure == 0;
+    data["manual_exposure"] = value.manualExposure;
     data["automatic_gain"] = true;
     data["automatic_white_balance"] = true;
+    data["lights_forced_off"] = true;
+    data["telegram_commands"] = telegramCommandsEnabled();
+    data["stream_enabled"] = streamEnabled();
+    data["stream_active"] = streamActive();
+    data["stream_url"] = nullptr;
+    if (streamEnabled()) data["stream_url"] = streamBaseUrl();
     data["brightness"] = value.brightness;
     data["contrast"] = value.contrast;
     data["saturation"] = value.saturation;
@@ -400,6 +445,11 @@ void deviceStatus(JsonObject data, const SchedulerState& state) {
 }
 
 bool deviceDetect(String& error) {
+    if (streamActive()) {
+        // Grayscale inference would re-initialise the sensor under the viewer every run.
+        error = kStreamBusy;
+        return false;
+    }
     latest = runPersonDetection(active.minimum, active.margin);
     detectionAvailable = true;
     detectionCompleted = millis();
@@ -458,6 +508,10 @@ void deviceActionDone() {
 }
 
 void deviceRunScheduledAI() {
+    if (streamActive()) {
+        Serial.println("Live stream active; scheduled person detection skipped");
+        return;
+    }
     String error;
     if (!deviceDetect(error)) {
         Serial.printf("Local AI failed: %s\n", error.c_str());

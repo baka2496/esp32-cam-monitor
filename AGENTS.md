@@ -9,7 +9,7 @@
 ## 專案
 
 - **類型**：ESP32-CAM 韌體（PlatformIO / Arduino）
-- **功能**：自適應拍攝／Telegram 拍照／定期監控／本地 TFLite 人物偵測／區網 MCP
+- **功能**：自適應拍攝／Telegram 拍照／定期監控／本地 TFLite 人物偵測／區網 MCP／區網即時影片／夜間模式
 - **非**：雲端 VLM、ESP-WHO（本板非 S3）、Web 後端
 
 ## 工作流
@@ -18,6 +18,9 @@
 2. 改動最小化；修完自行編譯驗證  
 3. 更新 `tasks/todo.md`（≤100 行）；規範正文僅維護在 `AGENTS.md`
 4. 不提交 `src/config.h`（含 secrets）
+5. **隱蔽需求：任何功能都不得點亮板載燈**（GPIO4 閃光燈保持 LOW、GPIO33 紅燈保持 HIGH）；host check `lights` 會擋下回歸
+6. 即時影片（port 81）只限同子網＋`STREAM_TOKEN`，不得轉發上網
+7. `TELEGRAM_COMMANDS 0`（與 Hermes 共用 Bot）時韌體絕不可呼叫 getUpdates；host check `Hermes mode` 會擋下回歸
 
 ## 建置
 

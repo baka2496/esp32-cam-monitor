@@ -7,10 +7,20 @@
 // Telegram Bot
 #define BOT_TOKEN "123456:ABC-DEF..."
 #define CHAT_ID "your-chat-id"
+// 1 = this board answers Telegram commands itself (needs its own bot).
+// 0 = send-only: reuse the bot Hermes Agent already runs. Hermes controls the
+//     camera over LAN MCP; this board only pushes alerts/photos. Never let two
+//     programs poll one bot: Telegram hands each message to only one of them.
+#define TELEGRAM_COMMANDS 1
 
 // LAN MCP: generate a random token (at least 32 characters); empty disables MCP.
 // Never reuse the Telegram token. Send Authorization: Bearer <MCP_AUTH_TOKEN>.
 #define MCP_AUTH_TOKEN ""
+
+// LAN live video on port 81: random key, at least 16 characters; empty disables it.
+// Generate with: python -c "import secrets; print(secrets.token_hex(16))"
+// Telegram /live sends http://<board-ip>:81/?key=<STREAM_TOKEN> to CHAT_ID only.
+#define STREAM_TOKEN ""
 
 // Optional display label (e.g. 客廳); hostname stays unique and automatic.
 #define DEVICE_NAME ""

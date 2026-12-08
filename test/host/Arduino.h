@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
+#include <map>
 #include <string>
 #include <type_traits>
 class String : public std::string {
@@ -37,6 +39,11 @@ inline bool hasPsram = true;
 inline unsigned long millis() { return clockMs; }
 inline void delay(unsigned long ms) { clockMs += ms; }
 inline bool psramFound() { return hasPsram; }
+inline void* ps_realloc(void* pointer,size_t size) { return realloc(pointer,size); }
+constexpr int OUTPUT=3, LOW=0, HIGH=1;
+inline std::map<int,int> pinModes, pinLevels;
+inline void pinMode(int pin,int mode) { pinModes[pin]=mode; }
+inline void digitalWrite(int pin,int level) { pinLevels[pin]=level; }
 struct SerialMock {
     template<class... T> void printf(const char*, T...) {}
     template<class T> void println(T) {}
