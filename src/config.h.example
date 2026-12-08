@@ -50,3 +50,7 @@
 #define MIN_AI_INTERVAL_SEC 3
 #define MAX_MONITOR_INTERVAL_SEC 86400
 #define MAX_AI_INTERVAL_SEC 86400
+
+// Optional HTTPS base URL (e.g. Tailscale Serve https://host.ts.net:8443) to attach
+// a Telegram Mini App live-view button on boot notifications. Leave empty to skip.
+#define STREAM_PUBLIC_BASE_URL ""

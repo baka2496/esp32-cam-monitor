@@ -118,6 +118,21 @@ void sendMessageTelegram(const String& message) {
     deviceRecordTelegram(bot->sendMessage(CHAT_ID, deviceTag() + "\n" + message, ""));
 }
 
+void sendMessageWithWebAppTelegram(const String& message, const String& buttonText, const String& webAppUrl) {
+    if (!bot) return;
+    if (!buttonText.length() || !webAppUrl.length()) {
+        sendMessageTelegram(message);
+        return;
+    }
+    JsonDocument kbDoc;
+    JsonObject btn = kbDoc.to<JsonArray>().add<JsonArray>().add<JsonObject>();
+    btn["text"] = buttonText;
+    btn["web_app"]["url"] = webAppUrl;
+    String keyboard;
+    serializeJson(kbDoc, keyboard);
+    deviceRecordTelegram(bot->sendMessageWithInlineKeyboard(CHAT_ID, deviceTag() + "\n" + message, "", keyboard));
+}
+
 static String detectionMessage(JsonObjectConst result) {
     if (!(result["available"] | false)) return "尚無偵測紀錄\n";
     String msg = "完成時間：開機後 " + String(result["completed_uptime_sec"].as<unsigned long>()) + " 秒\n";

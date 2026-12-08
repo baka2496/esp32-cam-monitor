@@ -543,7 +543,7 @@ static void testNightCamera() {
     uint8_t* buffer=nullptr; size_t capacity=0,length=0;
     const int gets=getCount, returns=returnCount;
     assert(cameraStreamFrame(buffer,capacity,length));
-    assert(config.pixel_format==PIXFORMAT_JPEG && sensor.status.framesize==FRAMESIZE_VGA);
+    assert(config.pixel_format==PIXFORMAT_JPEG && sensor.status.framesize==kStreamFrameSize);
     assert(length==1541 && capacity==1541 && !memcmp(buffer,pixels,length));
     assert(registers["quality"]==kStreamJpegQuality && kStreamJpegQuality>cameraSettings().jpegQuality);
     uint8_t* firstBuffer=buffer;
@@ -592,6 +592,7 @@ static void testStreamLogic() {
     assert(page.find(STREAM_TOKEN)==std::string::npos); // The key never sits in the page source.
     assert(page.find("/stream")!=std::string::npos && page.find("width=device-width")!=std::string::npos);
     assert(page.find("no-referrer")!=std::string::npos);
+    assert(page.find("重新連線")!=std::string::npos && page.find("12000")!=std::string::npos); // reconnect button + watchdog
     assert(!streamActive() && streamTryAcquire() && streamActive() && !streamTryAcquire());
     streamRelease(); assert(!streamActive());
     std::cout<<"stream logic: key check, same-subnet rule, multipart header, links, page and single viewer passed\n";
@@ -705,6 +706,11 @@ static void testHermesMode() {
     telegramPending.clear();
     sendMessageTelegram("alert still goes out");
     assert(telegramReplies.size()==replies+1 && telegramReplies.back().find("alert still goes out")!=std::string::npos);
+    const auto kbBefore=telegramKeyboards.size();
+    sendMessageWithWebAppTelegram("boot plain", "開啟", "");
+    assert(telegramKeyboards.size()==kbBefore); // Empty URL falls back to plain message.
+    sendMessageWithWebAppTelegram("boot with app", "📹 開啟即時畫面", "https://example.ts.net:8443/?key=abc");
+    assert(telegramKeyboards.size()==kbBefore+1 && telegramKeyboards.back().find("https://example.ts.net:8443/?key=abc")!=std::string::npos);
     assert(snapshot()["telegram_commands"]==false);
     delay(3000);
     // Hermes drives everything over MCP instead.
