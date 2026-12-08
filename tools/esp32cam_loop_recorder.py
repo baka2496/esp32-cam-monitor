@@ -118,7 +118,7 @@ def encode_frames_to_mp4(
         "-i",
         str(concat_path),
         "-vf",
-        "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+        "crop=iw:trunc(iw*9/16/2)*2",
         "-c:v",
         "libx264",
         "-preset",

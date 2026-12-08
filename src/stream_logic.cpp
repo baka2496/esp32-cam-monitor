@@ -89,7 +89,7 @@ main{max-width:960px;margin:0 auto;padding:12px 16px}
 .bar{display:flex;align-items:center;justify-content:space-between;margin:4px 0 10px}
 h1{font-size:18px;margin:0}
 button{background:#2b2b2b;color:#eee;border:1px solid #444;border-radius:6px;padding:6px 12px;font-size:13px;cursor:pointer}
-img{display:block;width:100%;height:auto;background:#000;border-radius:6px;min-height:180px}
+img{display:block;width:100%;aspect-ratio:16/9;object-fit:cover;background:#000;border-radius:6px;min-height:180px}
 p{font-size:14px;line-height:1.5;color:#bbb;margin:10px 0 0}
 #s{color:#9fd49f}
 </style></head><body><main>

@@ -290,7 +290,7 @@ static void handleCommand(const String& text, SchedulerState& state) {
         configureTelegram("monitor", args.as<JsonObjectConst>(), state); return;
     }
     if (command == "/photo" || command == "/detect") {
-        framesize_t resolution = FRAMESIZE_SVGA;
+        framesize_t resolution = FRAMESIZE_HD;
         if (command == "/photo" && !deviceResolution(argument.length() ? argument.c_str() : "svga", resolution)) {
             sendMessageTelegram("❌ 解析度請填 vga、svga、xga 或 uxga。"); return;
         }

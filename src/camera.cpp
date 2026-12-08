@@ -437,7 +437,7 @@ bool captureGray96(uint8_t* outBuf, size_t outBufLen) {
 
 bool cameraStreamFrame(uint8_t*& buffer, size_t& capacity, size_t& length) {
     CameraLock lock;
-    const framesize_t size = kStreamFrameSize;
+    const framesize_t size = psramFound() ? kStreamFrameSize : FRAMESIZE_CIF;
     if (!g_cameraReady || g_currentFormat != PIXFORMAT_JPEG) {
         if (!cameraInitWithFormat(PIXFORMAT_JPEG, size)) return false;
     }

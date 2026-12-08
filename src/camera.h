@@ -32,10 +32,10 @@ void cameraLightsOff();
 bool cameraInit();
 
 constexpr int kMaxManualExposure = 1200;  // OV2640 AEC lines; one full frame at UXGA.
-// Live view only: compact CIF (400x296) + quality 15 keeps frames small (~3-5KB)
-// so live viewing stays stable even on weak WiFi (-80 dBm). Photos/alerts keep saved settings.
-constexpr framesize_t kStreamFrameSize = FRAMESIZE_CIF;
-constexpr int kStreamJpegQuality = 15;
+// Live view only: VGA (640x480) + quality 16 stays light (~6-8KB on clean signal)
+// while feeding crisp 16:9 widescreen crops in the viewer page and MP4 loop recorder.
+constexpr framesize_t kStreamFrameSize = FRAMESIZE_VGA;
+constexpr int kStreamJpegQuality = 16;
 
 struct CameraSettings {
     int brightness = 0;
