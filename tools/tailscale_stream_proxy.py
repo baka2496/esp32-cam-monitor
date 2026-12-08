@@ -12,9 +12,32 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import re
 import socket
 import threading
 import time
+
+_RECORDER_LOCK = threading.Lock()
+_RECORDER_SOCKETS: set[socket.socket] = set()
+
+
+def _preempt_recorders() -> bool:
+    """Close any active background recorder connections so a human viewer gets priority."""
+    with _RECORDER_LOCK:
+        targets = list(_RECORDER_SOCKETS)
+        _RECORDER_SOCKETS.clear()
+    if not targets:
+        return False
+    for sock in targets:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+    return True
 
 
 def resolve_target(host: str, fallback_ip: str, port: int, timeout: float = 3.0) -> socket.socket:
@@ -157,11 +180,24 @@ def forward_response(upstream: socket.socket, client: socket.socket, done: threa
 def handle_client(client: socket.socket, target_host: str, fallback_ip: str, target_port: int) -> None:
     client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     upstream: socket.socket | None = None
+    is_recorder = False
     try:
         request_line = read_http_request_line(client)
         if not request_line:
             return
+        is_recorder = b"recorder=1" in request_line
+        if is_recorder:
+            # Strip internal marker before forwarding to ESP32.
+            request_line = re.sub(rb"[&?]recorder=1", b"", request_line)
+        else:
+            # ESP32's esp_http_server is single-threaded: preempt the background recorder
+            # on ANY human request (including GET / HTML page), not just /stream.
+            if _preempt_recorders():
+                time.sleep(0.8)
         upstream = resolve_target(target_host, fallback_ip, target_port)
+        if is_recorder:
+            with _RECORDER_LOCK:
+                _RECORDER_SOCKETS.add(upstream)
         minimal_req = (
             request_line
             + f"\r\nHost: {fallback_ip}:{target_port}\r\nConnection: close\r\n\r\n".encode("ascii")
@@ -188,6 +224,9 @@ def handle_client(client: socket.socket, target_host: str, fallback_ip: str, tar
         except OSError:
             pass
     finally:
+        if is_recorder and upstream is not None:
+            with _RECORDER_LOCK:
+                _RECORDER_SOCKETS.discard(upstream)
         close_both(upstream, client)
 
 
