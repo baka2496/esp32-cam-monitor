@@ -131,7 +131,13 @@ def encode_frames_to_mp4(
         "+faststart",
         str(tmp_mp4),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
     if res.returncode != 0 or not tmp_mp4.exists() or tmp_mp4.stat().st_size == 0:
         if tmp_mp4.exists():
             try:
