@@ -26,3 +26,5 @@ jobs:
         run: pio run
       - name: Host checks (real sources + hardware doubles)
         run: python test/run_host_checks.py
+      - name: Background tools tests
+        run: python -m unittest discover -s test -p "test_*.py" -v
