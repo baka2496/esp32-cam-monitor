@@ -235,7 +235,7 @@ def main() -> None:
     parser.add_argument("--listen-host", default="127.0.0.1")
     parser.add_argument("--listen-port", type=int, default=8181)
     parser.add_argument("--target-host", default="esp32cam-6809472d6c60.local")
-    parser.add_argument("--fallback-ip", default="192.168.1.116")
+    parser.add_argument("--fallback-ip", default="192.168.50.88")
     parser.add_argument("--target-port", type=int, default=81)
     args = parser.parse_args()
 
