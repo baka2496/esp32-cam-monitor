@@ -41,6 +41,23 @@ static void connectWiFi() {
     }
 }
 
+static const char* kCameraMissingMessage =
+    "⚠️ 監視器找不到鏡頭（鏡頭沒有回應），目前拍不到畫面。\n"
+    "請把監視器電源拔掉 5 秒再插回；如果還是不行，檢查鏡頭排線有沒有鬆。";
+static bool cameraMissingAlerted = false;
+
+// One Telegram message per outage; re-armed once the camera works again.
+static void checkCameraMissing() {
+    if (!cameraMissing()) {
+        cameraMissingAlerted = false;
+        return;
+    }
+    if (cameraMissingAlerted || WiFi.status() != WL_CONNECTED) return;
+    cameraMissingAlerted = true;
+    Serial.println("Camera missing; alerting owner");
+    sendMessageTelegram(kCameraMissingMessage);
+}
+
 void setup() {
     // First thing: the flash and red LEDs must never light up (covert placement).
     cameraLightsOff();
@@ -48,10 +65,11 @@ void setup() {
     Serial.println("\n\n=== ESP32-CAM Remote Monitor ===");
 
     // Initialize camera (JPEG mode)
-    if (!cameraInit()) {
-        Serial.println("FATAL: Camera init failed, restarting...");
-        delay(3000);
-        ESP.restart();
+    // A missing sensor survives soft restarts (only unplugging power helps), so keep
+    // booting: Wi-Fi, MCP and Telegram stay up and the loop tells the owner.
+    for (int attempt = 0; attempt < 3 && !cameraInit(); ++attempt) {
+        Serial.println("Camera init failed; retrying");
+        delay(2000);
     }
 
     if (!deviceControlInit(schedulerState)) {
@@ -89,7 +107,12 @@ void setup() {
     // Initialize Telegram bot
     telegramInit(secureClient);
 
-    sendMessageWithWebAppTelegram("🟢 監視器已上線", "📹 開啟即時畫面", streamRemoteViewerUrl());
+    if (cameraMissing()) {
+        cameraMissingAlerted = true;
+        sendMessageTelegram(kCameraMissingMessage);
+    } else {
+        sendMessageWithWebAppTelegram("🟢 監視器已上線", "📹 開啟即時畫面", streamRemoteViewerUrl());
+    }
 
     Serial.println("Setup complete!");
 }
@@ -110,11 +133,16 @@ void loop() {
     // Handle Telegram commands
     if (handleTelegramMessages(schedulerState)) return;
 
-    // Only one heavy camera/network job per loop (AI preferred when both due).
-    bool heavyJobRan = false;
+    // Only one heavy camera/network job per loop (motion, then AI, then monitor).
+    bool heavyJobRan = deviceMotionLoop();
+    checkCameraMissing();
 
-    // Local person detection: gray inference, then JPEG alert if person found
-    if (shouldRunAI(schedulerState)) {
+    // Motion alerts replace scheduled person detection: alternating JPEG motion frames
+    // with grayscale inference would re-initialise the sensor every few seconds.
+    if (!heavyJobRan && shouldRunAI(schedulerState) && deviceMotionEnabled()) {
+        markAIRunning(schedulerState);
+        markAIDone(schedulerState);
+    } else if (!heavyJobRan && shouldRunAI(schedulerState)) {
         markAIRunning(schedulerState);
         heavyJobRan = true;
         Serial.println("Scheduled local person detection...");

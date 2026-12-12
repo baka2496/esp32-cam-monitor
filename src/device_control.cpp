@@ -3,7 +3,9 @@
 #include "telegram.h"
 #include "device_identity.h"
 #include "stream_logic.h"
+#include "motion.h"
 #include <Preferences.h>
+#include <atomic>
 #include <WiFi.h>
 #include <math.h>
 #include <string.h>
@@ -20,8 +22,11 @@
 
 namespace {
 constexpr size_t kSettingsBytes = 1024;
-// v1 had six camera fields; v2 adds manual_exposure. v1 blobs load with automatic exposure.
-constexpr int kSettingsVersion = 2;
+// v1 had six camera fields; v2 adds manual_exposure; v3 adds four motion fields to "monitor".
+// Older blobs load with automatic exposure and motion alerts off.
+constexpr int kSettingsVersion = 3;
+constexpr int kDefaultMotionAreaPct = 2;
+constexpr int kDefaultMotionCooldownSec = 30;
 constexpr unsigned long kActionIntervalMs = 3000;
 constexpr unsigned long kAlertRetryMs = 30000;
 const char kStreamBusy[] = "即時影片觀看中，人物偵測暫停；關閉直播畫面後再試";
@@ -34,6 +39,10 @@ struct Settings {
     float minimum = PERSON_MIN_SCORE;
     float margin = PERSON_SCORE_MARGIN;
     int cooldown = ALERT_COOLDOWN_SEC;
+    bool motionEnabled = false;
+    int motionAreaPct = kDefaultMotionAreaPct;
+    int motionCooldown = kDefaultMotionCooldownSec;
+    bool motionRequirePerson = false;
 };
 struct Health {
     bool available = false;
@@ -51,7 +60,7 @@ bool storageOpen = false;
 bool settingsPersisted = false;
 String settingsError;
 Settings active;
-Health cameraHealth, telegramHealth, inferenceHealth, mcpPhotoHealth, alertHealth;
+Health cameraHealth, telegramHealth, inferenceHealth, mcpPhotoHealth, alertHealth, motionHealth;
 PersonDetectionResult latest;
 bool detectionAvailable = false;
 unsigned long detectionCompleted = 0;
@@ -61,6 +70,35 @@ unsigned long lastAlertSuccess = 0;
 bool alertSuccessValid = false;
 unsigned long lastAlertFailure = 0;
 bool alertFailureValid = false;
+
+// Motion: the live-stream task and the main loop each keep their own detector; values
+// they share are atomics, and one pending photo is handed from the stream task to the
+// loop (single producer, single consumer).
+std::atomic<bool> motionOn{false};
+std::atomic<int> motionArea{kDefaultMotionAreaPct};
+std::atomic<unsigned long> motionCooldownMs{kDefaultMotionCooldownSec * 1000UL};
+std::atomic<unsigned long> lastMotionAlert{0};
+std::atomic<bool> motionAlertValid{false};
+std::atomic<unsigned long> lastMotionFailure{0};
+std::atomic<bool> motionFailureValid{false};
+std::atomic<bool> pendingMotionReady{false};
+std::atomic<int> lastMotionPct{-1};
+std::atomic<unsigned long> lastMotionSampleUptime{0};
+std::atomic<unsigned long> motionEvents{0};
+uint8_t* pendingMotionJpeg = nullptr;
+size_t pendingMotionCapacity = 0;
+size_t pendingMotionLength = 0;
+int pendingMotionPct = 0;
+MotionDetector loopDetector, streamDetector;
+unsigned long loopMotionSampled = 0, streamMotionSampled = 0;
+bool loopMotionSampledValid = false, streamMotionSampledValid = false;
+// After a failed grab the loop backs off: retrying every second re-initialises the camera
+// repeatedly, and five failed inits in a row reboot the board.
+constexpr unsigned long kMotionCaptureBackoffMs = 30000;
+unsigned long loopMotionFailedAt = 0;
+bool loopMotionFailed = false;
+uint8_t* loopMotionJpeg = nullptr;
+size_t loopMotionCapacity = 0;
 
 void record(Health& health, bool success, const String& error) {
     health.available = true;
@@ -176,6 +214,14 @@ bool monitorPatch(JsonObjectConst args, Settings& value) {
         } else if (!strcmp(key, "ai_interval_sec")) {
             if (!integer(field.value(), MIN_AI_INTERVAL_SEC, MAX_AI_INTERVAL_SEC,
                          value.aiInterval)) return false;
+        } else if (!strcmp(key, "motion_enabled") || !strcmp(key, "motion_require_person")) {
+            if (!field.value().is<bool>()) return false;
+            if (!strcmp(key, "motion_enabled")) value.motionEnabled = field.value().as<bool>();
+            else value.motionRequirePerson = field.value().as<bool>();
+        } else if (!strcmp(key, "motion_area_pct")) {
+            if (!integer(field.value(), 1, 50, value.motionAreaPct)) return false;
+        } else if (!strcmp(key, "motion_cooldown_sec")) {
+            if (!integer(field.value(), 0, 86400, value.motionCooldown)) return false;
         } else return false;
     }
     return true;
@@ -218,6 +264,10 @@ void settingsJson(JsonObject data, const Settings& value) {
     monitor["ai_enabled"] = value.aiEnabled;
     monitor["monitor_interval_sec"] = value.monitorInterval;
     monitor["ai_interval_sec"] = value.aiInterval;
+    monitor["motion_enabled"] = value.motionEnabled;
+    monitor["motion_area_pct"] = value.motionAreaPct;
+    monitor["motion_cooldown_sec"] = value.motionCooldown;
+    monitor["motion_require_person"] = value.motionRequirePerson;
     JsonObject detection = data["detection"].to<JsonObject>();
     detection["person_min_score"] = value.minimum;
     detection["person_score_margin"] = value.margin;
@@ -235,7 +285,9 @@ bool equal(const Settings& a, const Settings& b) {
     return cameraEqual(a.camera, b.camera) && a.monitorEnabled == b.monitorEnabled &&
         a.aiEnabled == b.aiEnabled && a.monitorInterval == b.monitorInterval &&
         a.aiInterval == b.aiInterval && a.minimum == b.minimum &&
-        a.margin == b.margin && a.cooldown == b.cooldown;
+        a.margin == b.margin && a.cooldown == b.cooldown &&
+        a.motionEnabled == b.motionEnabled && a.motionAreaPct == b.motionAreaPct &&
+        a.motionCooldown == b.motionCooldown && a.motionRequirePerson == b.motionRequirePerson;
 }
 
 Settings current(const SchedulerState& state) {
@@ -255,6 +307,15 @@ void applyScheduler(const Settings& value, SchedulerState& state) {
     state.aiEnabled = value.aiEnabled;
     state.monitorIntervalSec = value.monitorInterval;
     state.aiIntervalSec = value.aiInterval;
+    if (value.motionEnabled && !active.motionEnabled) {
+        // Fresh start: never compare against a frame from before motion was switched on.
+        loopMotionSampledValid = streamMotionSampledValid = false;
+        loopDetector.reset();
+        streamDetector.reset();
+    }
+    motionArea = value.motionAreaPct;
+    motionCooldownMs = static_cast<unsigned long>(value.motionCooldown) * 1000UL;
+    motionOn = value.motionEnabled;
     active = value;
 }
 
@@ -299,7 +360,16 @@ bool deviceControlInit(SchedulerState& state) {
     active = Settings();
     const CameraSettings previousCamera = cameraSettings();
     state = SchedulerState();
-    cameraHealth = telegramHealth = inferenceHealth = mcpPhotoHealth = alertHealth = Health();
+    cameraHealth = telegramHealth = inferenceHealth = mcpPhotoHealth = alertHealth = motionHealth = Health();
+    motionOn = false;
+    motionArea = kDefaultMotionAreaPct;
+    motionCooldownMs = kDefaultMotionCooldownSec * 1000UL;
+    motionAlertValid = motionFailureValid = pendingMotionReady = false;
+    lastMotionPct = -1;
+    motionEvents = 0;
+    loopMotionSampledValid = streamMotionSampledValid = loopMotionFailed = false;
+    loopDetector.reset();
+    streamDetector.reset();
     latest = PersonDetectionResult();
     detectionAvailable = false;
     detectionCompleted = 0;
@@ -327,8 +397,9 @@ bool deviceControlInit(SchedulerState& state) {
     JsonObjectConst detection = root["detection"].as<JsonObjectConst>();
     const int version = root["version"].is<bool>() || !root["version"].is<int>() ? 0 : root["version"].as<int>();
     const size_t cameraFields = version == 1 ? 6 : 7;
-    if (root.size() != 4 || (version != 1 && version != kSettingsVersion) ||
-        camera.size() != cameraFields || camera["preset"].is<const char*>() || monitor.size() != 4 ||
+    const size_t monitorFields = version == 3 ? 8 : 4;
+    if (root.size() != 4 || version < 1 || version > kSettingsVersion ||
+        camera.size() != cameraFields || camera["preset"].is<const char*>() || monitor.size() != monitorFields ||
         detection.size() != 3 || !patch("camera", camera, loaded) ||
         !patch("monitor", monitor, loaded) || !patch("detection", detection, loaded)) {
         settingsError = "保存設定格式無效，目前使用預設值";
@@ -420,6 +491,16 @@ void deviceStatus(JsonObject data, const SchedulerState& state) {
     data["ai_enabled"] = state.aiEnabled;
     data["monitor_interval_sec"] = state.monitorIntervalSec;
     data["ai_interval_sec"] = state.aiIntervalSec;
+    data["motion_enabled"] = active.motionEnabled;
+    data["motion_area_pct"] = active.motionAreaPct;
+    data["motion_cooldown_sec"] = active.motionCooldown;
+    data["motion_require_person"] = active.motionRequirePerson;
+    data["motion_cooldown_remaining_sec"] = remaining(lastMotionAlert, motionCooldownMs, motionAlertValid);
+    data["motion_events"] = motionEvents.load();
+    data["motion_last_changed_pct"] = nullptr;
+    if (lastMotionPct >= 0) data["motion_last_changed_pct"] = lastMotionPct.load();
+    data["motion_last_sample_uptime_sec"] = lastMotionSampleUptime / 1000UL;
+    data["ai_paused_by_motion"] = active.motionEnabled && state.aiEnabled;
     data["person_min_score"] = active.minimum;
     data["person_score_margin"] = active.margin;
     data["alert_cooldown_sec"] = active.cooldown;
@@ -442,6 +523,7 @@ void deviceStatus(JsonObject data, const SchedulerState& state) {
     healthJson(health["inference"].to<JsonObject>(), inferenceHealth);
     healthJson(health["mcp_photo"].to<JsonObject>(), mcpPhotoHealth);
     healthJson(health["alert"].to<JsonObject>(), alertHealth);
+    healthJson(health["motion"].to<JsonObject>(), motionHealth);
 }
 
 bool deviceDetect(String& error) {
@@ -539,4 +621,121 @@ void deviceRunScheduledAI() {
         Serial.printf("Person alert failed: %s\n", error.c_str());
         sendMessageTelegram("🚨 偵測到有人，但警報照片傳送失敗");
     }
+}
+
+namespace {
+bool motionCoolingDown() {
+    return remaining(lastMotionAlert, motionCooldownMs, motionAlertValid) ||
+           remaining(lastMotionFailure, kAlertRetryMs, motionFailureValid);
+}
+
+String motionCaption(int changedPct, const char* extra) {
+    String caption = "🚶 偵測到畫面有人／物在動（約 " + String(changedPct) + "% 畫面變化）";
+    if (extra && *extra) caption += "\n" + String(extra);
+    return caption;
+}
+
+bool sendMotionJpeg(uint8_t* jpeg, size_t length, const String& caption) {
+    camera_fb_t frame = {};
+    frame.buf = jpeg;
+    frame.len = length;
+    frame.format = PIXFORMAT_JPEG;
+    const bool sent = sendPhotoTelegram(&frame, caption.c_str());
+    record(motionHealth, sent, "動態警報照片傳送失敗");
+    if (sent) {
+        lastMotionAlert = millis();
+        motionAlertValid = true;
+        motionFailureValid = false;
+    } else {
+        lastMotionFailure = millis();
+        motionFailureValid = true;
+    }
+    return sent;
+}
+
+MotionResult sampleMotion(MotionDetector& detector, const uint8_t* jpeg, size_t length) {
+    MotionGrid grid;
+    if (!motionGridFromJpeg(jpeg, length, grid)) {
+        record(motionHealth, false, "動態偵測畫面解碼失敗");
+        return MotionResult();
+    }
+    const MotionResult result = detector.update(grid, motionArea, millis());
+    lastMotionPct = result.changedPct;
+    lastMotionSampleUptime = millis();
+    return result;
+}
+}  // namespace
+
+bool deviceMotionEnabled() { return motionOn; }
+
+void deviceMotionStreamFrame(const uint8_t* jpeg, size_t length) {
+    if (!motionOn || !jpeg || !length) return;
+    const unsigned long now = millis();
+    if (streamMotionSampledValid && now - streamMotionSampled < kMotionSampleMs) return;
+    streamMotionSampled = now;
+    streamMotionSampledValid = true;
+    const MotionResult result = sampleMotion(streamDetector, jpeg, length);
+    if (!result.triggered || motionCoolingDown() || pendingMotionReady) return;
+    // Hand the frame to the main loop; the stream task must not block on Telegram.
+    if (length > pendingMotionCapacity) {
+        uint8_t* grown = (uint8_t*)ps_realloc(pendingMotionJpeg, length);
+        if (!grown) return;
+        pendingMotionJpeg = grown;
+        pendingMotionCapacity = length;
+    }
+    memcpy(pendingMotionJpeg, jpeg, length);
+    pendingMotionLength = length;
+    pendingMotionPct = result.changedPct;
+    ++motionEvents;
+    pendingMotionReady = true;
+}
+
+bool deviceMotionLoop() {
+    if (pendingMotionReady) {
+        Serial.println("Motion during live view; sending alert photo");
+        sendMotionJpeg(pendingMotionJpeg, pendingMotionLength,
+                       motionCaption(pendingMotionPct, active.motionRequirePerson
+                           ? "（即時影片觀看中，無法另外確認是不是人）" : nullptr));
+        pendingMotionReady = false;
+        return true;
+    }
+    if (!motionOn || streamActive()) return false;
+    const unsigned long now = millis();
+    if (loopMotionSampledValid && now - loopMotionSampled < kMotionSampleMs) return false;
+    if (loopMotionFailed && now - loopMotionFailedAt < kMotionCaptureBackoffMs) return false;
+    loopMotionSampled = now;
+    loopMotionSampledValid = true;
+    size_t length = 0;
+    if (!cameraStreamFrame(loopMotionJpeg, loopMotionCapacity, length)) {
+        record(motionHealth, false, "動態偵測取像失敗，30 秒後重試");
+        loopMotionFailedAt = now;
+        loopMotionFailed = true;
+        loopDetector.reset();
+        return true;
+    }
+    loopMotionFailed = false;
+    const MotionResult result = sampleMotion(loopDetector, loopMotionJpeg, length);
+    if (!result.triggered) return true;
+    if (motionCoolingDown()) {
+        Serial.println("Motion detected; cooldown active");
+        return true;
+    }
+    ++motionEvents;
+    String extra;
+    if (active.motionRequirePerson) {
+        String error;
+        if (!deviceDetect(error)) {
+            extra = "（人物確認失敗：" + error + "，仍先通知）";
+        } else if (!latest.personDetected) {
+            Serial.printf("Motion %d%% but no person (%.2f); no alert\n", result.changedPct, latest.personScore);
+            loopDetector.reset();  // the gray capture changed the sensor mode
+            return true;
+        } else {
+            extra = "（已確認是人，分數 " + String(latest.personScore, 2) + "）";
+        }
+        loopDetector.reset();
+    }
+    Serial.printf("Motion %d%% of frame; sending alert photo\n", result.changedPct);
+    sendMotionJpeg(loopMotionJpeg, length, motionCaption(result.changedPct, extra.c_str()));
+    return true;
 }

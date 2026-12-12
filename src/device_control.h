@@ -18,3 +18,9 @@ bool deviceResolution(const char* name, framesize_t& resolution);
 bool deviceActionReady(String& error);
 void deviceActionDone();
 void deviceRunScheduledAI();
+// Motion alerts. Loop: samples ~1/s when no one is watching, sends any photo the
+// stream task queued; returns true when it did camera/network work this loop.
+bool deviceMotionLoop();
+// Live-stream task: feed each sent frame (rate-limited inside); never blocks on Telegram.
+void deviceMotionStreamFrame(const uint8_t* jpeg, size_t length);
+bool deviceMotionEnabled();

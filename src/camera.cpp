@@ -153,6 +153,11 @@ static bool cameraInitWithFormat(pixformat_t format, framesize_t frameSize) {
     if (err != ESP_OK) {
         Serial.printf("Camera init failed (fmt=%d): 0x%x\n", (int)format, err);
         g_initFailStreak++;
+        if (err == ESP_ERR_NOT_FOUND) {
+            // The sensor vanished from its bus (loose ribbon or sensor power). A software
+            // restart cannot power-cycle it, so stay online and let the loop alert instead.
+            return false;
+        }
         if (g_initFailStreak >= 5) {
             Serial.println("Camera init failed 5 times, restarting...");
             delay(1000);
@@ -177,6 +182,8 @@ static bool cameraInitWithFormat(pixformat_t format, framesize_t frameSize) {
     }
     return true;
 }
+
+bool cameraMissing() { return g_initFailStreak > 0; }
 
 bool cameraInit() {
     CameraLock lock;
@@ -439,15 +446,15 @@ bool cameraStreamFrame(uint8_t*& buffer, size_t& capacity, size_t& length) {
     CameraLock lock;
     const framesize_t size = psramFound() ? kStreamFrameSize : FRAMESIZE_CIF;
     if (!g_cameraReady || g_currentFormat != PIXFORMAT_JPEG) {
-        if (!cameraInitWithFormat(PIXFORMAT_JPEG, size)) return false;
+        if (!cameraInitWithFormat(PIXFORMAT_JPEG, size)) { Serial.println("Stream frame: JPEG init failed"); return false; }
     }
     sensor_t* sensor = esp_camera_sensor_get();
     if (!sensor) return false;
     const bool sizeChanged = sensor->status.framesize != size;
-    if (sizeChanged && sensor->set_framesize(sensor, size) != 0) return false;
+    if (sizeChanged && sensor->set_framesize(sensor, size) != 0) { Serial.println("Stream frame: set_framesize failed"); return false; }
     const bool qualityChanged = g_activeQuality != kStreamJpegQuality;
     if (qualityChanged) {
-        if (sensor->set_quality(sensor, kStreamJpegQuality) != 0) return false;
+        if (sensor->set_quality(sensor, kStreamJpegQuality) != 0) { Serial.println("Stream frame: set_quality failed"); return false; }
         g_activeQuality = kStreamJpegQuality;
     }
     if (sizeChanged || qualityChanged) {
@@ -455,8 +462,9 @@ bool cameraStreamFrame(uint8_t*& buffer, size_t& capacity, size_t& length) {
         if (camera_fb_t* stale = esp_camera_fb_get()) esp_camera_fb_return(stale);
     }
     camera_fb_t* fb = esp_camera_fb_get();
-    if (!fb) return false;
+    if (!fb) { Serial.println("Stream frame: no frame from camera"); return false; }
     bool ok = fb->format == PIXFORMAT_JPEG && fb->len > 0;
+    if (!ok) Serial.printf("Stream frame: bad frame format=%d len=%u\n", (int)fb->format, (unsigned)fb->len);
     if (ok && fb->len > capacity) {
         // Grow only; the stream reuses one buffer so frames never wait on the network
         // while holding a camera frame buffer.

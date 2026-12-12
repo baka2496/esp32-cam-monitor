@@ -30,6 +30,8 @@ void cameraLightsOff();
 
 // Default: JPEG mode for Telegram photos.
 bool cameraInit();
+// True after the latest camera init attempt failed (e.g. sensor not found).
+bool cameraMissing();
 
 constexpr int kMaxManualExposure = 1200;  // OV2640 AEC lines; one full frame at UXGA.
 // Live view & loop recording: SVGA (800x600, cropped to 800x448 16:9) + quality 10.

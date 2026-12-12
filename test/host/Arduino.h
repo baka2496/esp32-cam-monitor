@@ -52,7 +52,8 @@ inline SerialMock Serial;
 struct EspMock {
     uint64_t efuseMac = 0x0000c3b2a1286f24ULL;
     uint64_t getEfuseMac() const { return efuseMac; }
-    void restart() {}
+    int restarts = 0;
+    void restart() { ++restarts; }
     uint32_t getFreeHeap() const { return 123456; }
     uint32_t getFreePsram() const { return hasPsram?2345678:0; }
 };

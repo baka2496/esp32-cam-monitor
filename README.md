@@ -66,6 +66,17 @@ Telegram 只接受 `CHAT_ID`，照片固定傳到該 chat。MCP 共 **9 個工�
 
 原有指令保留：`/monitor_on`、`/monitor_off`、`/monitor_interval <秒>`、`/ai_on`、`/ai_off`、`/ai_interval <秒>`。
 
+### 有人走動通知
+
+`/motion_on`、`/motion_off`（MCP：`monitor_configure` 的 `motion_enabled`；Hermes 直接說「開有人走動通知」）。
+
+- 約每秒拍一張小圖，切成 16×12 格跟前一秒比；**連續兩次**都有超過 `motion_area_pct`（預設 2%）的格子變化才傳照片到 Telegram。整個畫面一起變亮／變暗（開關燈、自動曝光）不算；超過 60% 畫面同時變化也不算。
+- 看即時影片或錄影時也會偵測（直接用影片畫面），照片由主程式送出，不會卡住影片。
+- 通知後 `motion_cooldown_sec`（預設 30 秒）內不重複通知；傳送失敗 30 秒後重試。
+- `motion_require_person`（預設關閉）會先跑人物偵測才通知；觀看影片時無法確認。實機兩次鏡頭失聯都發生在切到人物偵測（灰階）之後，**建議保持關閉**。
+- 開啟時定期人物偵測自動暫停（避免鏡頭一直切模式）。
+- 鏡頭失聯（找不到鏡頭 0x105）時板子不再無限重開，而是保持上線並在 Telegram 通知「請拔電源 5 秒再插回」；取像失敗後每 30 秒重試一次。
+
 拍照解析度：`vga`＝640×480、`svga`＝800×600（預設）、`xga`＝1024×768、`uxga`＝1600×1200。MCP 使用 `resolution` 參數；無 PSRAM 時降為 CIF（400×296）。
 
 ### 設定參數
@@ -82,6 +93,9 @@ Telegram 的 JSON 與 MCP 的 `arguments` 使用相同欄位。三個設定工�
 | 相機 | `jpeg_quality` | 整數 8～20，預設 8；越小越清楚、檔案越大 |
 | 監控 | `monitor_enabled`、`ai_enabled` | `true`／`false`，預設關閉 |
 | 監控 | `monitor_interval_sec`、`ai_interval_sec` | 整數 3～86400 秒，預設各 10 秒 |
+| 監控 | `motion_enabled`、`motion_require_person` | `true`／`false`，預設關閉 |
+| 監控 | `motion_area_pct` | 整數 1～50，預設 2（畫面變化多少 % 才算有動） |
+| 監控 | `motion_cooldown_sec` | 整數 0～86400 秒，預設 30 |
 | 偵測 | `person_min_score`、`person_score_margin` | 數值 0～1，預設 0.7／0.2 |
 | 偵測 | `alert_cooldown_sec` | 整數 0～86400 秒，預設 0＝關閉冷卻 |
 

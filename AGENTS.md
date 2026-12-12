@@ -41,7 +41,8 @@ pio device monitor --port COM3 --baud 115200
 
 - **main**：loop 內同輪只跑一個重型任務；AI 優先；cooldown  
 - **scheduler**：完成後 `mark*Done` 才更新時間戳  
-- **camera**：lazy format；config 零初始化；init 連敗可重啟  
+- **camera**：lazy format；config 零初始化；init 連敗可重啟，但找不到鏡頭（0x105）不重啟（軟重開救不回，只會讓板子離線），改由 loop 用 Telegram 通知  
+- **motion**：有人走動通知；串流任務只排隊照片、不得呼叫 Telegram；取像失敗至少退避 30 秒；改動須維持 host check `motion`  
 - **ai_monitor**：結構化推論結果，明確區分失敗與無人
 - **device_control**：兩入口共用設定／操作、NVS 原子保存、最近結果與 health
 - **telegram**：授權 chat、間隔 3～86400  

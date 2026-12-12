@@ -6,7 +6,8 @@ enum framesize_t { FRAMESIZE_96X96, FRAMESIZE_QQVGA, FRAMESIZE_QVGA, FRAMESIZE_C
 enum gainceiling_t { GAINCEILING_2X, GAINCEILING_4X, GAINCEILING_8X, GAINCEILING_16X, GAINCEILING_32X,
                      GAINCEILING_64X, GAINCEILING_128X };
 constexpr int LEDC_CHANNEL_0=0, LEDC_TIMER_0=0, CAMERA_GRAB_LATEST=0;
-constexpr int CAMERA_FB_IN_PSRAM=0, CAMERA_FB_IN_DRAM=1, ESP_OK=0;
+constexpr int CAMERA_FB_IN_PSRAM=0, CAMERA_FB_IN_DRAM=1, ESP_OK=0, ESP_ERR_NOT_FOUND=0x105;
+inline int failCameraInitWith=0;  // non-zero: esp_camera_init returns this
 using esp_err_t = int;
 struct camera_config_t {
     int ledc_channel,ledc_timer,pin_d0,pin_d1,pin_d2,pin_d3,pin_d4,pin_d5,pin_d6,pin_d7;

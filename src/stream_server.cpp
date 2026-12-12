@@ -1,6 +1,7 @@
 #include "stream_server.h"
 #include "stream_logic.h"
 #include "camera.h"
+#include "device_control.h"
 #include <Arduino.h>
 #include <WiFi.h>
 #include "esp_http_server.h"
@@ -105,6 +106,7 @@ esp_err_t streamHandler(httpd_req_t* req) {
             if (result == ESP_OK) result = httpd_resp_send_chunk(req, "\r\n", 2);
         }
         const unsigned long afterSend = millis();
+        if (result == ESP_OK) deviceMotionStreamFrame(buffer, length);  // ~1/s, never blocks on Telegram
         if (result == ESP_OK && (++sentFrames == 1 || sentFrames % 5 == 0)) {
             Serial.printf("Live stream #%lu: %u bytes (grab=%lums send=%lums)\n",
                           sentFrames, (unsigned)length, afterGrab - started, afterSend - afterGrab);

@@ -149,7 +149,12 @@ static String buildStatusMessage(const SchedulerState& state) {
     String msg = "=== 系統狀態 ===\n";
     msg += deviceConnectionMessage() + "\n\n";
     msg += "定期監控：" + String(state.monitorEnabled ? "開啟" : "關閉") + "，間隔 " + String(state.monitorIntervalSec) + " 秒\n";
-    msg += "人物偵測：" + String(state.aiEnabled ? "開啟" : "關閉") + "，間隔 " + String(state.aiIntervalSec) + " 秒\n";
+    msg += "人物偵測：" + String(state.aiEnabled ? "開啟" : "關閉") + "，間隔 " + String(state.aiIntervalSec) + " 秒";
+    msg += (doc["ai_paused_by_motion"] | false) ? "（動態通知開啟中，暫停）\n" : "\n";
+    msg += "有人走動通知：" + String((doc["motion_enabled"] | false) ? "開啟" : "關閉");
+    msg += "，畫面變化 ≥" + String(doc["motion_area_pct"].as<int>()) + "%";
+    msg += "，冷卻 " + String(doc["motion_cooldown_sec"].as<int>()) + " 秒";
+    msg += (doc["motion_require_person"] | false) ? "，需確認是人\n" : "\n";
     msg += "最低分數：" + String(doc["person_min_score"].as<float>(), 3);
     msg += "；分數差：" + String(doc["person_score_margin"].as<float>(), 3) + "\n";
     msg += "警報冷卻：" + String(doc["alert_cooldown_sec"].as<int>()) + " 秒（0 為關閉）\n";
@@ -207,8 +212,10 @@ static String buildHelpMessage() {
         "/monitor_interval <秒>－監控間隔\n"
         "/ai_on、/ai_off－定期人物偵測開關\n"
         "/ai_interval <秒>－偵測間隔\n"
+        "/motion_on、/motion_off－有人走動就傳照片通知（約每秒檢查一次）\n"
         "/monitor <JSON>－同時調整開關／間隔，例如 /monitor {\"monitor_enabled\":true,\"ai_interval_sec\":10}\n"
-        "可調 monitor_enabled、ai_enabled、monitor_interval_sec、ai_interval_sec；間隔 3～86400 秒\n"
+        "可調 monitor_enabled、ai_enabled、monitor_interval_sec、ai_interval_sec（3～86400 秒）、"
+        "motion_enabled、motion_area_pct（1～50，畫面變化多少才算）、motion_cooldown_sec（0～86400）、motion_require_person\n"
         "/detect－立即偵測一次並回傳分數，不自動發警報\n"
         "/detect_status－查最近結果與時間\n"
         "/detect_config <JSON>－調門檻與警報冷卻，例如 /detect_config {\"person_min_score\":0.7,\"person_score_margin\":0.2,\"alert_cooldown_sec\":30}\n"
@@ -274,6 +281,12 @@ static void handleCommand(const String& text, SchedulerState& state) {
         }
         const char* group = command == "/camera" ? "camera" : command == "/monitor" ? "monitor" : "detection";
         configureTelegram(group, args.as<JsonObjectConst>(), state); return;
+    }
+    if (command == "/motion_on" || command == "/motion_off") {
+        if (argument.length()) { sendMessageTelegram("❌ 此開關指令不接受參數。"); return; }
+        JsonDocument args;
+        args["motion_enabled"] = command == "/motion_on";
+        configureTelegram("monitor", args.as<JsonObjectConst>(), state); return;
     }
     if (command == "/monitor_on" || command == "/monitor_off" || command == "/ai_on" || command == "/ai_off" ||
         command == "/monitor_interval" || command == "/ai_interval") {

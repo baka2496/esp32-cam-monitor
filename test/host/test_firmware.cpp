@@ -25,6 +25,7 @@ static bool hostTelegramCommands=true;
 #include "../../src/mcp_server.cpp"
 #include "../../src/scheduler.cpp"
 #include "../../src/stream_logic.cpp"
+#include "../../src/motion.cpp"
 
 static PersonDetectionResult nextDetection;
 static float calledMinimum=0,calledMargin=0;
@@ -44,6 +45,7 @@ static uint8_t pixels[96*96];
 static camera_fb_t frame;
 sensor_t* esp_camera_sensor_get() { return &sensor; }
 esp_err_t esp_camera_init(const camera_config_t* c) {
+    if(failCameraInitWith) return failCameraInitWith;
     config=*c; ++initCount; sensor.status.framesize=c->frame_size; return ESP_OK;
 }
 esp_err_t esp_camera_deinit() { return ESP_OK; }
@@ -623,7 +625,8 @@ static void testNightControl() {
     state=SchedulerState{}; assert(cameraSetSettings(CameraSettings())); assert(deviceControlInit(state));
     assert(cameraSettings().manualExposure==600 && cameraSettings().gainCeiling==GAINCEILING_128X);
     JsonDocument stored; assert(!deserializeJson(stored,preferencesData.begin()->second.data(),preferencesData.begin()->second.size()));
-    assert(stored["version"]==2 && stored["camera"].size()==7 && stored["camera"]["preset"].isNull());
+    assert(stored["version"]==3 && stored["camera"].size()==7 && stored["camera"]["preset"].isNull());
+    assert(stored["monitor"].size()==8 && stored["monitor"]["motion_enabled"]==false);
     assert(configure("camera","{\"preset\":\"day\"}",error) && snapshot()["camera_mode"]=="day");
     assert(cameraSettings().gainCeiling==GAINCEILING_16X && cameraSettings().exposureLevel==1);
     // Boards upgraded from the original firmware keep their saved v1 settings.
@@ -733,6 +736,172 @@ static void testHermesMode() {
     std::cout<<"Hermes mode: shared bot never polled, alerts still sent, live link and presets over MCP passed\n";
 }
 
+// A 100x56 luma frame (800x448 at 1/8). blobX>=0 draws a bright 20x32 "person".
+static std::vector<uint8_t> motionFrame(int blobX,int noise=0,int shift=0) {
+    std::vector<uint8_t> frame(100*56);
+    for(int y=0;y<56;++y) for(int x=0;x<100;++x) {
+        int value=80+(x%20)+shift+(((x*7+y*13)%3)?noise:-noise);
+        if(blobX>=0 && x>=blobX && x<blobX+20 && y>=12 && y<44) value=210;
+        frame[y*100+x]=(uint8_t)std::max(0,std::min(255,value));
+    }
+    return frame;
+}
+
+static MotionGrid motionGrid(const std::vector<uint8_t>& frame) {
+    MotionGrid grid; motionGridFromLuma(frame.data(),100,56,grid); assert(grid.valid); return grid;
+}
+
+static void testMotion() {
+    // Detector: noise, lighting and exposure shifts are not motion; a walking blob is.
+    const auto still=motionFrame(-1), left=motionFrame(20), right=motionFrame(60);
+    MotionDetector detector; unsigned long t=1000;
+    assert(!detector.update(motionGrid(still),2,t).candidate && detector.hasReference());
+    t+=1000; assert(!detector.update(motionGrid(still),2,t).candidate);
+    t+=1000; assert(!detector.update(motionGrid(motionFrame(-1,6)),2,t).candidate);      // sensor noise
+    t+=1000; assert(!detector.update(motionGrid(motionFrame(-1,0,50)),2,t).candidate);   // lights / auto exposure
+    detector.reset(); t+=1000; detector.update(motionGrid(still),2,t);
+    t+=1000; auto first=detector.update(motionGrid(left),2,t);
+    assert(first.candidate && !first.triggered && first.changedPct>=2);
+    t+=1000; auto second=detector.update(motionGrid(right),2,t);
+    assert(second.candidate && second.triggered);                                      // two checks in a row
+    t+=1000; assert(!detector.update(motionGrid(right),2,t).triggered);                // stopped moving
+    // Auto exposure brightening the whole frame while someone walks: still motion.
+    detector.reset(); t+=1000; detector.update(motionGrid(still),2,t);
+    std::vector<uint8_t> brighterWalk=motionFrame(-1,0,20);
+    for(int y=12;y<44;++y) for(int x=40;x<60;++x) brighterWalk[y*100+x]=230;
+    t+=1000; auto exposed=detector.update(motionGrid(brighterWalk),2,t);
+    assert(exposed.candidate && exposed.changedPct<=kMotionMaxAreaPct);
+    detector.reset(); t+=1000; detector.update(motionGrid(still),50,t);
+    t+=1000; assert(!detector.update(motionGrid(left),50,t).candidate);                // below area threshold
+    detector.reset(); t+=1000; detector.update(motionGrid(still),2,t);
+    t+=kMotionGapResetMs+1000; assert(!detector.update(motionGrid(left),2,t).candidate); // stale reference dropped
+    std::vector<uint8_t> scrambled(still);
+    for(int y=0;y<56;++y) for(int x=0;x<100;++x) {
+        const int band=(x*kMotionCols/100)%5;
+        scrambled[y*100+x]=(uint8_t)(band<2?200:band<4?0:still[y*100+x]);
+    }
+    detector.reset(); t+=1000; detector.update(motionGrid(still),2,t);
+    t+=1000; auto whole=detector.update(motionGrid(scrambled),2,t);
+    assert(whole.changedPct>kMotionMaxAreaPct && !whole.candidate);                    // whole frame = not a person
+    // JPEG path decodes at 1/8 into the same grid; decode failure is reported.
+    jpegLumaWidth=100; jpegLumaHeight=56; jpegLumaFrames={left}; jpegSampleIndex=0;
+    uint8_t jpeg[16]={0xff,0xd8,1,2,3,4,5,6,7,8,9,10,11,12,0xff,0xd9};
+    MotionGrid decoded; assert(motionGridFromJpeg(jpeg,sizeof(jpeg),decoded));
+    assert(!memcmp(decoded.luma,motionGrid(left).luma,kMotionCells));
+    failJpegDecode=true; assert(!motionGridFromJpeg(jpeg,sizeof(jpeg),decoded)); failJpegDecode=false;
+
+    // Settings: validated, saved (v3) and restored; scheduled AI pauses while motion is on.
+    String error; state=SchedulerState{}; preferencesData.clear(); assert(deviceControlInit(state));
+    WiFiClientSecure client; telegramInit(client);
+    assert(!deviceMotionLoop() && snapshot()["motion_enabled"]==false);
+    for(const char* bad:{"{\"motion_area_pct\":0}","{\"motion_area_pct\":51}","{\"motion_area_pct\":true}",
+                         "{\"motion_cooldown_sec\":-1}","{\"motion_require_person\":\"yes\"}","{\"motion_enabled\":1}"})
+        assert(!configure("monitor",bad,error));
+    assert(configure("monitor","{\"motion_enabled\":true,\"ai_enabled\":true}",error));
+    auto status=snapshot();
+    assert(status["motion_enabled"]==true && status["ai_paused_by_motion"]==true);
+    assert(status["motion_area_pct"]==2 && status["motion_cooldown_sec"]==30 && status["motion_require_person"]==false);
+    state=SchedulerState{}; assert(deviceControlInit(state) && snapshot()["motion_enabled"]==true);
+
+    // A failed grab backs off 30 s instead of re-initialising the camera every second
+    // (five failed inits in a row reboot the board).
+    failCapture=true; const int failedGets=failedGetCount;
+    assert(deviceMotionLoop() && failedGetCount>failedGets);
+    const int afterFail=failedGetCount;
+    for(int i=0;i<25;++i) { delay(1000); assert(!deviceMotionLoop()); }
+    assert(failedGetCount==afterFail && snapshot()["health"]["motion"]["success"]==false);
+    failCapture=false;
+    // Camera vanished from its bus (0x105): never reboot (a soft restart cannot bring it back),
+    // report it, and probe only every 30 s; recovers once the sensor answers again.
+    { CameraLock lock; esp_camera_deinit(); g_cameraReady=false; }
+    failCameraInitWith=ESP_ERR_NOT_FOUND; const int restarts=ESP.restarts;
+    for(int i=0;i<8;++i) { delay(30000); deviceMotionLoop(); }
+    assert(ESP.restarts==restarts && cameraMissing());
+    failCameraInitWith=0; delay(24000);
+    delay(6000); jpegLumaFrames={still}; jpegSampleIndex=0;
+    assert(deviceMotionLoop() && jpegSampleIndex==1 && !cameraMissing());
+    delay(1000);
+    // Nobody watching: sample ~1/s, alert on the second moving check, then cool down.
+    jpegLumaFrames={still,still,left,right,left,right,right,left,right}; jpegSampleIndex=0;
+    const auto sends=telegramRequests.size();
+    assert(deviceMotionLoop());                          // reference
+    assert(!deviceMotionLoop() && jpegSampleIndex==1);   // rate limited
+    delay(1000); assert(deviceMotionLoop());             // still
+    delay(1000); deviceMotionLoop();                     // moving once
+    assert(telegramRequests.size()==sends);
+    delay(1000); deviceMotionLoop();                     // moving twice -> photo
+    assert(telegramRequests.size()==sends+1);
+    assert(telegramRequests.back().find("sendPhoto")!=std::string::npos);
+    assert(telegramRequests.back().find("偵測到畫面有人")!=std::string::npos);
+    status=snapshot();
+    assert(status["motion_events"]==1 && status["motion_cooldown_remaining_sec"].as<int>()>0);
+    assert(status["health"]["motion"]["success"]==true);
+    delay(1000); deviceMotionLoop(); delay(1000); deviceMotionLoop();
+    assert(telegramRequests.size()==sends+1);           // cooling down
+    delay(30000); deviceMotionLoop();                    // new reference after the gap
+    delay(1000); deviceMotionLoop(); delay(1000); deviceMotionLoop();
+    assert(telegramRequests.size()==sends+2);
+    // A failed send retries after 30 s instead of the full cooldown.
+    telegramConnectSuccess=false;
+    assert(configure("monitor","{\"motion_cooldown_sec\":0}",error));
+    jpegLumaFrames={still,left,right}; jpegSampleIndex=0;
+    delay(5000); deviceMotionLoop(); delay(1000); deviceMotionLoop(); delay(1000); deviceMotionLoop();
+    assert(snapshot()["health"]["motion"]["success"]==false && snapshot()["motion_cooldown_remaining_sec"]==0);
+    telegramConnectSuccess=true;
+
+    // Live view: the stream task queues the frame, the loop sends it, nothing samples twice.
+    jpegLumaFrames={still,left,right}; jpegSampleIndex=0;
+    delay(31000);
+    assert(streamTryAcquire());
+    const auto beforeStream=telegramRequests.size();
+    deviceMotionStreamFrame(jpeg,sizeof(jpeg));
+    delay(1000); deviceMotionStreamFrame(jpeg,sizeof(jpeg));
+    deviceMotionStreamFrame(jpeg,sizeof(jpeg)); assert(jpegSampleIndex==2);      // rate limited
+    delay(1000); deviceMotionStreamFrame(jpeg,sizeof(jpeg));
+    assert(telegramRequests.size()==beforeStream);                              // stream task never sends
+    assert(deviceMotionLoop() && telegramRequests.size()==beforeStream+1);
+    assert(telegramRequests.back().find(std::string((const char*)jpeg+2,4))!=std::string::npos);
+    assert(!deviceMotionLoop() && jpegSampleIndex==3);                          // loop does not grab while streaming
+    // Cooldown also holds back live-view alerts.
+    assert(configure("monitor","{\"motion_cooldown_sec\":60}",error));
+    jpegLumaFrames={still,left,right}; jpegSampleIndex=0;
+    delay(5000); deviceMotionStreamFrame(jpeg,sizeof(jpeg));
+    delay(1000); deviceMotionStreamFrame(jpeg,sizeof(jpeg));
+    delay(1000); deviceMotionStreamFrame(jpeg,sizeof(jpeg));
+    assert(jpegSampleIndex==3 && !deviceMotionLoop() && telegramRequests.size()==beforeStream+1);
+    assert(configure("monitor","{\"motion_cooldown_sec\":0}",error));
+    delay(1000);
+    streamRelease();
+
+    // Optional person check: motion without a person stays quiet.
+    assert(configure("monitor","{\"motion_require_person\":true}",error));
+    nextDetection=PersonDetectionResult(); nextDetection.success=true; nextDetection.personScore=0.1f; nextDetection.noPersonScore=0.9f;
+    jpegLumaFrames={still,left,right}; jpegSampleIndex=0;
+    const auto beforePerson=telegramRequests.size(); const int runs=inferenceCalls;
+    delay(5000); deviceMotionLoop(); delay(1000); deviceMotionLoop(); delay(1000); deviceMotionLoop();
+    assert(inferenceCalls==runs+1 && telegramRequests.size()==beforePerson);
+    goodDetection(); jpegLumaFrames={still,left,right}; jpegSampleIndex=0;
+    delay(1000); deviceMotionLoop(); delay(1000); deviceMotionLoop(); delay(1000); deviceMotionLoop();
+    assert(telegramRequests.size()==beforePerson+1 && telegramRequests.back().find("已確認是人")!=std::string::npos);
+
+    // Telegram and MCP expose the same switches.
+    assert(telegramCommand("/start").find("/motion_on")!=std::string::npos);
+    telegramCommand("/motion_off"); assert(snapshot()["motion_enabled"]==false);
+    assert(telegramCommand("/motion_on now").find("不接受參數")!=std::string::npos && snapshot()["motion_enabled"]==false);
+    telegramCommand("/motion_on"); assert(snapshot()["motion_enabled"]==true);
+    assert(telegramCommand("/status").find("有人走動通知：開啟")!=std::string::npos);
+    delay(3000);
+    auto tools=payload(mcpExchange("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/list\"}"));
+    assert(tools["result"]["tools"][3]["inputSchema"]["properties"]["motion_area_pct"]["maximum"]==50);
+    auto changed=payload(mcpExchange(call("monitor_configure","{\"motion_area_pct\":5}")));
+    assert(changed["result"]["structuredContent"]["motion_area_pct"]==5);
+    delay(3000);
+    assert(payload(mcpExchange(call("monitor_configure","{\"motion_area_pct\":51}")))["error"]["code"]==-32602);
+    jpegLumaFrames.clear(); jpegSampleIndex=0;
+    preferencesData.clear(); state=SchedulerState{}; assert(deviceControlInit(state));
+    std::cout<<"motion: noise/lighting ignored, walking detected in 2 checks, cooldown, retry, live view handoff, person check, Telegram/MCP switches passed\n";
+}
+
 int main(int argc,char** argv) {
     testLightsOff();
     setupSensor();
@@ -754,7 +923,7 @@ int main(int argc,char** argv) {
         return 0;
     }
     testIdentity(); testCamera(); testSharedControl(); testMcp(); testTelegram();
-    testNightCamera(); testStreamLogic(); testNightControl(); testNightInterfaces(); testHermesMode();
+    testNightCamera(); testStreamLogic(); testNightControl(); testNightInterfaces(); testHermesMode(); testMotion();
     if(const char* path=getenv("DUMP_TELEGRAM")) {
         // Lets a reviewer render the real replies at phone width.
         if(FILE* out=fopen(path,"wb")) {
