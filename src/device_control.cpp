@@ -368,23 +368,29 @@ bool streamSizeFromName(const char* name, framesize_t& size) {
 // reads it) is untouched.
 void loadStreamSize() {
     cameraSetStreamFrameSize(kStreamFrameSize);
+    streamSetAutoSize(true);  // default and fallback for missing or unknown values
     if (!openStorage() || !preferences.isKey("stream_size")) return;
     framesize_t size;
-    if (streamSizeFromName(preferences.getString("stream_size", "").c_str(), size)) cameraSetStreamFrameSize(size);
+    if (streamSizeFromName(preferences.getString("stream_size", "").c_str(), size)) {
+        streamSetAutoSize(false);
+        cameraSetStreamFrameSize(size);
+    }
 }
 
 bool configureStreamSize(JsonObjectConst args, String& error) {
-    framesize_t size;
-    if (args.size() != 1 || !args["stream_size"].is<const char*>() ||
-        !streamSizeFromName(args["stream_size"].as<const char*>(), size)) {
-        error = "stream_size 只能單獨設定，值為 vga、hvga 或 qvga";
+    framesize_t size = FRAMESIZE_VGA;
+    const char* name = args["stream_size"].is<const char*>() ? args["stream_size"].as<const char*>() : nullptr;
+    const bool automatic = name && !strcmp(name, "auto");
+    if (args.size() != 1 || !name || (!automatic && !streamSizeFromName(name, size))) {
+        error = "stream_size 只能單獨設定，值為 auto、vga、hvga 或 qvga";
         return false;
     }
-    if (!openStorage() || preferences.putString("stream_size", streamSizeName(size)) == 0) {
+    if (!openStorage() || preferences.putString("stream_size", automatic ? "auto" : streamSizeName(size)) == 0) {
         error = "影片尺寸保存失敗，已保留原設定";
         return false;
     }
-    cameraSetStreamFrameSize(size);
+    streamSetAutoSize(automatic);
+    if (!automatic) cameraSetStreamFrameSize(size);  // auto keeps the current size and adapts from there
     return true;
 }
 }  // namespace
@@ -456,7 +462,8 @@ void deviceStatus(JsonObject data, const SchedulerState& state) {
     data["telegram_commands"] = telegramCommandsEnabled();
     data["stream_enabled"] = streamEnabled();
     data["stream_active"] = streamActive();
-    data["stream_size"] = streamSizeName(cameraStreamFrameSize());
+    data["stream_size"] = streamAutoSize() ? "auto" : streamSizeName(cameraStreamFrameSize());
+    data["stream_size_active"] = streamSizeName(cameraStreamFrameSize());
     data["stream_url"] = nullptr;
     if (streamEnabled()) data["stream_url"] = streamBaseUrl();
     data["brightness"] = value.brightness;

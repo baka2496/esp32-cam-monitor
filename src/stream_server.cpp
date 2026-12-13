@@ -72,6 +72,10 @@ esp_err_t streamHandler(httpd_req_t* req) {
     size_t packetCap = 0;
     int failures = 0;
     unsigned long sentFrames = 0;
+    StreamAdapter adapter;
+    adapter.reset(streamSizeLevel(cameraStreamFrameSize()), millis());
+    // Time between delivered frames (grab, send, pacing and retries): what the viewer sees.
+    unsigned long lastDelivered = millis();
     esp_err_t result = ESP_OK;
     while (result == ESP_OK) {
         const unsigned long started = millis();
@@ -109,6 +113,21 @@ esp_err_t streamHandler(httpd_req_t* req) {
             Serial.printf("Live stream #%lu: %u bytes (grab=%lums send=%lums)\n",
                           sentFrames, (unsigned)length, afterGrab - started, afterSend - afterGrab);
         }
+        if (result == ESP_OK && streamAutoSize()) {
+            // Follow manual switches made while watching (e.g. vga -> auto).
+            const int current = streamSizeLevel(cameraStreamFrameSize());
+            if (adapter.level() != current) adapter.reset(current, afterSend);
+            const int before = adapter.level();
+            const unsigned long periodMs = afterSend - lastDelivered;
+            const float averageBefore = adapter.averageMs();
+            const int level = adapter.onFrame(periodMs, afterSend);
+            if (sentFrames % 50 == 0) Serial.printf("Live stream auto: level %d, avg %.0f ms/frame\n", level, adapter.averageMs());
+            if (level != before) {
+                cameraSetStreamFrameSize(streamLevelSize(level));
+                Serial.printf("Live stream auto size: level %d -> %d (avg %.0f ms/frame)\n", before, level, averageBefore);
+            }
+        }
+        if (result == ESP_OK) lastDelivered = afterSend;
         const unsigned long spent = afterSend - started;
         if (spent < kStreamFrameIntervalMs) delay(kStreamFrameIntervalMs - spent);
     }

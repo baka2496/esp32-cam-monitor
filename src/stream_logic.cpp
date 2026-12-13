@@ -29,6 +29,61 @@ void streamPrepareWiFi() {
 #endif
 }
 
+namespace {
+std::atomic<bool> autoSize{true};
+constexpr framesize_t kLevelSizes[kStreamLevels] = {FRAMESIZE_VGA, FRAMESIZE_HVGA, FRAMESIZE_QVGA};
+}
+
+framesize_t streamLevelSize(int level) {
+    if (level < 0) level = 0;
+    if (level >= kStreamLevels) level = kStreamLevels - 1;
+    return kLevelSizes[level];
+}
+
+int streamSizeLevel(framesize_t size) {
+    for (int level = 0; level < kStreamLevels; ++level) if (kLevelSizes[level] == size) return level;
+    return 0;
+}
+
+bool streamAutoSize() { return autoSize.load(); }
+void streamSetAutoSize(bool enabled) { autoSize.store(enabled); }
+
+void StreamAdapter::reset(int level, unsigned long now) {
+    change(level, now);
+    growWaitMs_ = kStreamGrowAfterMs;
+    probing_ = false;
+}
+
+void StreamAdapter::change(int level, unsigned long now) {
+    level_ = level < 0 ? 0 : (level >= kStreamLevels ? kStreamLevels - 1 : level);
+    averageMs_ = -1;
+    slow_ = fast_ = false;
+    slowSince_ = fastSince_ = now;
+}
+
+int StreamAdapter::onFrame(unsigned long frameMs, unsigned long now) {
+    // Smooth over several frames: one late packet must not flip the size.
+    averageMs_ = averageMs_ < 0 ? frameMs : averageMs_ * 0.8f + frameMs * 0.2f;
+    const bool slow = averageMs_ > kStreamSlowFrameMs && level_ < kStreamLevels - 1;
+    const bool fast = level_ > 0 && averageMs_ < kStreamFastFrameMs;
+    if (slow != slow_) { slow_ = slow; slowSince_ = now; }
+    if (fast != fast_) { fast_ = fast; fastSince_ = now; }
+    // A probe that stayed smooth through its window succeeded: probe eagerly again.
+    if (probing_ && now - grewAt_ >= kStreamProbeWindowMs) { probing_ = false; growWaitMs_ = kStreamGrowAfterMs; }
+    if (slow_ && now - slowSince_ >= kStreamShrinkAfterMs) {
+        if (probing_) {
+            growWaitMs_ = growWaitMs_ * 2 > kStreamMaxGrowWaitMs ? kStreamMaxGrowWaitMs : growWaitMs_ * 2;
+            probing_ = false;
+        }
+        change(level_ + 1, now);
+    } else if (fast_ && now - fastSince_ >= growWaitMs_) {
+        change(level_ - 1, now);
+        probing_ = true;
+        grewAt_ = now;
+    }
+    return level_;
+}
+
 bool streamTryAcquire() {
     bool expected = false;
     return viewerActive.compare_exchange_strong(expected, true);
