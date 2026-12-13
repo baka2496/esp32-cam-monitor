@@ -32,10 +32,9 @@ void cameraLightsOff();
 bool cameraInit();
 
 constexpr int kMaxManualExposure = 1200;  // OV2640 AEC lines; one full frame at UXGA.
-// Live view & loop recording: SVGA (800x600, cropped to 800x448 16:9) + quality 10.
-// Avoids OV2640's HD mode high-clock striping on long ribbon cables while staying sharp.
-constexpr framesize_t kStreamFrameSize = FRAMESIZE_SVGA;
-constexpr int kStreamJpegQuality = 10;
+// Live view: VGA (640x480) + quality 12 for smooth high-FPS streaming while staying clear on phones.
+constexpr framesize_t kStreamFrameSize = FRAMESIZE_VGA;
+constexpr int kStreamJpegQuality = 12;
 
 struct CameraSettings {
     int brightness = 0;
