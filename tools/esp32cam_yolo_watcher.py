@@ -1,8 +1,12 @@
 """Real-time person (including partial body/legs/hands) detector for ESP32-CAM using YOLOv8n.
 
-Connects to the ESP32-CAM MJPEG stream through the local proxy (`&recorder=1`),
-so human viewers opening the live page immediately preempt the watcher and the
-watcher resumes automatically afterwards.
+Reads the live video from the local stream hub (tools/tailscale_stream_proxy.py), which
+shares one board connection with human viewers and the recorder, so alerts keep working
+while someone watches.
+
+Alerts can be switched on/off at any time through a local MCP server (default
+127.0.0.1:8183/mcp, tools person_alerts_set / person_alerts_status) that Hermes uses; the
+switch is saved in .pio/person_alerts.json. While off, the watcher drops the video.
 
 When YOLOv8n detects a person (COCO class 0) across consecutive frames, it
 immediately sends the annotated high-res JPEG to Telegram with a cooldown to
@@ -28,6 +32,9 @@ import os
 import sys
 import torch
 from ultralytics import YOLO
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from person_alert_control import AlertControl, start_server  # noqa: E402
 
 
 def _lower_process_priority() -> None:
@@ -123,6 +130,66 @@ def detect_person(model: YOLO, jpeg_bytes: bytes, conf: float) -> tuple[float, b
     return best, (encoded.tobytes() if ok else jpeg_bytes)
 
 
+def run_stream(stream_url: str, model, args, control: AlertControl, bot_token: str, chat_id: str) -> None:
+    """Consume the hub stream until it ends or alerts are switched off."""
+    req = urllib.request.urlopen(stream_url, timeout=20)
+    buf = b""
+    last_infer = 0.0
+    hits = 0
+    fps_window_start, fps_frames = time.monotonic(), 0
+    control.stream_connected = True
+    control.last_error = None
+    try:
+        while control.enabled:
+            chunk = req.read1(8192) if hasattr(req, "read1") else req.read(8192)
+            if not chunk:
+                return
+            buf += chunk
+            # Always jump to the newest complete JPEG in the buffer for lowest latency.
+            latest_jpg = None
+            while True:
+                s = buf.find(b"\xff\xd8")
+                if s == -1:
+                    if len(buf) > 131072:
+                        buf = b""
+                    break
+                e = buf.find(b"\xff\xd9", s + 2)
+                if e == -1:
+                    if s > 0:
+                        buf = buf[s:]
+                    break
+                latest_jpg = buf[s : e + 2]
+                buf = buf[e + 2 :]
+                fps_frames += 1
+            now = time.monotonic()
+            if now - fps_window_start >= 5.0:
+                control.fps = fps_frames / (now - fps_window_start)
+                fps_window_start, fps_frames = now, 0
+            if latest_jpg is None or now - last_infer < args.min_interval_sec:
+                continue
+            last_infer = now
+            control.frames_seen += 1
+
+            score, annotated = detect_person(model, latest_jpg, args.conf)
+            if score < args.conf:
+                hits = 0
+                continue
+            hits += 1
+            last_alert = control.last_alert_epoch or 0.0
+            if hits >= args.confirm_frames and time.time() - last_alert >= control.cooldown_sec:
+                caption = f"👤 有人出現（信心度 {int(score * 100)}%）{time.strftime('%H:%M:%S')}"
+                if send_telegram_photo(bot_token, chat_id, annotated or latest_jpg, caption):
+                    control.record_alert()
+                    print(f"[{time.strftime('%H:%M:%S')}] Alert sent ({caption})", flush=True)
+                else:
+                    control.last_error = "Telegram 傳送失敗"
+                hits = 0
+    finally:
+        control.stream_connected = False
+        control.fps = 0.0
+        req.close()
+
+
 def main() -> None:
     repo_root = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description="ESP32-CAM real-time YOLOv8n person watcher.")
@@ -131,10 +198,12 @@ def main() -> None:
     parser.add_argument("--model", default=str(repo_root / ".pio" / "yolov8n.pt"))
     parser.add_argument("--conf", type=float, default=0.45, help="Minimum confidence for person (default 0.45)")
     parser.add_argument("--confirm-frames", type=int, default=2, help="Consecutive hits before alerting (default 2)")
-    parser.add_argument("--cooldown-sec", type=float, default=30.0, help="Seconds between Telegram alerts")
-    parser.add_argument("--min-interval-sec", type=float, default=0.6, help="Min seconds between inferences")
-    parser.add_argument("--retry-sec", type=int, default=10, help="Reconnect delay after stream disconnect/busy")
-    parser.add_argument("--test-frames", type=int, default=0, help="If >0, inspect N live frames and exit")
+    parser.add_argument("--cooldown-sec", type=float, default=30.0, help="Default seconds between alerts (saved switch wins)")
+    parser.add_argument("--min-interval-sec", type=float, default=0.5, help="Min seconds between inferences")
+    parser.add_argument("--retry-sec", type=float, default=2.0, help="Reconnect delay after stream disconnect")
+    parser.add_argument("--state", type=Path, default=repo_root / ".pio" / "person_alerts.json")
+    parser.add_argument("--control-port", type=int, default=8183, help="Local MCP switch for Hermes (0 = off)")
+    parser.add_argument("--test-frames", type=int, default=0, help="If >0, print scores for N live frames and exit")
     args = parser.parse_args()
     _lower_process_priority()
 
@@ -147,79 +216,43 @@ def main() -> None:
         Path("yolov8n.pt").replace(model_path)
 
     stream_url = f"{args.proxy_base.rstrip('/')}/stream?key={stream_token}&recorder=1"
+    if args.test_frames > 0:
+        req = urllib.request.urlopen(stream_url, timeout=20)
+        buf, tested = b"", 0
+        while tested < args.test_frames:
+            buf += req.read1(8192)
+            s = buf.find(b"\xff\xd8"); e = buf.find(b"\xff\xd9", s + 2) if s != -1 else -1
+            if s != -1 and e != -1:
+                score, _ = detect_person(model, buf[s : e + 2], args.conf)
+                buf = buf[e + 2 :]
+                tested += 1
+                print(f"[test {tested}/{args.test_frames}] person_conf={score:.3f}", flush=True)
+        return
+
+    control = AlertControl(args.state, args.cooldown_sec)
+    if args.control_port:
+        start_server(control, args.control_port)
     print(
-        f"[{time.strftime('%H:%M:%S')}] YOLOv8n watcher ready (conf>={args.conf}, "
-        f"confirm={args.confirm_frames}, cooldown={args.cooldown_sec}s)",
+        f"[{time.strftime('%H:%M:%S')}] YOLOv8n watcher ready (alerts {'on' if control.enabled else 'off'}, "
+        f"conf>={args.conf}, confirm={args.confirm_frames}, cooldown={control.cooldown_sec:g}s, "
+        f"switch=127.0.0.1:{args.control_port}/mcp)",
         flush=True,
     )
 
-    last_alert_at = 0.0
-    hits = 0
-    tested = 0
-
     while True:
+        if not control.enabled:
+            time.sleep(1.0)
+            continue
         try:
-            req = urllib.request.urlopen(stream_url, timeout=20)
-            buf = b""
-            last_infer = 0.0
-            try:
-                while True:
-                    chunk = req.read1(8192) if hasattr(req, "read1") else req.read(8192)
-                    if not chunk:
-                        break
-                    buf += chunk
-                    # Always jump to the newest complete JPEG in the buffer for lowest latency.
-                    latest_jpg = None
-                    while True:
-                        s = buf.find(b"\xff\xd8")
-                        if s == -1:
-                            if len(buf) > 131072:
-                                buf = b""
-                            break
-                        e = buf.find(b"\xff\xd9", s + 2)
-                        if e == -1:
-                            if s > 0:
-                                buf = buf[s:]
-                            break
-                        latest_jpg = buf[s : e + 2]
-                        buf = buf[e + 2 :]
-
-                    if latest_jpg is None:
-                        continue
-                    now = time.monotonic()
-                    if now - last_infer < args.min_interval_sec:
-                        continue
-                    last_infer = now
-
-                    score, annotated = detect_person(model, latest_jpg, args.conf)
-                    if args.test_frames > 0:
-                        tested += 1
-                        print(f"[test {tested}/{args.test_frames}] person_conf={score:.3f}", flush=True)
-                        if tested >= args.test_frames:
-                            return
-                        continue
-
-                    if score >= args.conf:
-                        hits += 1
-                        if hits >= args.confirm_frames and (now - last_alert_at) >= args.cooldown_sec:
-                            caption = f"👤 偵測到人（信心度 {int(score * 100)}%）"
-                            if send_telegram_photo(bot_token, chat_id, annotated or latest_jpg, caption):
-                                print(f"[{time.strftime('%H:%M:%S')}] Alert sent ({caption})", flush=True)
-                                last_alert_at = now
-                            hits = 0
-                    else:
-                        hits = 0
-            finally:
-                req.close()
+            run_stream(stream_url, model, args, control, bot_token, chat_id)
         except urllib.error.HTTPError as exc:
-            print(f"[{time.strftime('%H:%M:%S')}] Stream HTTP {exc.code}; retry in {args.retry_sec}s", flush=True)
+            control.last_error = f"影片 HTTP {exc.code}"
+            print(f"[{time.strftime('%H:%M:%S')}] Stream HTTP {exc.code}; retry in {args.retry_sec:g}s", flush=True)
         except Exception as exc:
-            print(f"[{time.strftime('%H:%M:%S')}] Stream paused ({exc}); retry in {args.retry_sec}s", flush=True)
-
-        hits = 0
-        if args.test_frames > 0:
-            return
-        time.sleep(args.retry_sec)
+            control.last_error = "收不到影片"
+            print(f"[{time.strftime('%H:%M:%S')}] Stream paused ({exc}); retry in {args.retry_sec:g}s", flush=True)
+        if control.enabled:
+            time.sleep(args.retry_sec)
 
 
 if __name__ == "__main__":

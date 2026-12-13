@@ -188,6 +188,16 @@ hermes mcp test esp32cam
 
 **注意**：`TELEGRAM_COMMANDS 1` 時千萬不要填 Hermes 的 Token——兩邊同時收訊息，Telegram 只會把每則訊息交給其中一邊，指令會隨機遺失。建議在路由器把板子 IP 設成固定，Hermes 的網址才不會失效。
 
+## 電腦端：影片分享與 YOLO 人物通知
+
+電腦上跑兩個背景程式（只綁 `127.0.0.1`）：
+
+- `tools/tailscale_stream_proxy.py`（`127.0.0.1:8181`，給 Tailscale Serve 用）：只跟板子拿**一份**影片，再分給所有觀看者、YOLO 和錄影。板子一次只能一個觀看者，有了它大家可以同時看，看影片時人物通知也照常；沒人需要影片 5 秒後就放開板子。觀看密碼在電腦端檢查（錯誤回 401）；慢的裝置會跳到最新畫面，不會越看越延遲。
+- `tools/esp32cam_yolo_watcher.py`：每 0.5 秒用 YOLOv8n 看最新畫面，連續 2 張有人（信心度 ≥45%）就把加框照片傳到 Telegram（約 1～2 秒內），預設冷卻 30 秒。
+  - **開關**：跟 Hermes 說「關掉人物通知」「打開人物通知」「人物通知現在開著嗎」。Hermes 透過本機 MCP `http://127.0.0.1:8183/mcp`（工具 `person_alerts_set`、`person_alerts_status`）切換；設定存在 `.pio/person_alerts.json`，重開也保留。關掉時不拿影片，板子的 Wi‑Fi 會空出來。
+  - Hermes 設定：`mcp_servers.person_alerts.url: http://127.0.0.1:8183/mcp`。
+- 兩者都要電腦開著才有作用。影片順不順主要看板子的 Wi‑Fi（實測 -77 dBm 時每秒約 1～12 張，起伏很大）。
+
 ## 保存、偵測與拍攝行為
 
 - **設定保存**：相機參數、監控／AI 開關及間隔、人物門檻與冷卻自動存入 NVS。已保存的開關若為開啟，重開機會恢復監控；保存失敗會回報並保留原設定。
