@@ -7,7 +7,7 @@
 // LAN-only MJPEG live view on its own port, so the MCP server on port 80 stays unchanged.
 constexpr int kStreamPort = 81;
 constexpr size_t kMinStreamTokenLength = 16;
-constexpr unsigned long kStreamFrameIntervalMs = 100;  // about 10 frames per second at most
+constexpr unsigned long kStreamFrameIntervalMs = 33;  // about 30 frames per second at most
 extern const char kStreamBoundary[];
 
 // STREAM_TOKEN in config.h must be at least 16 characters; otherwise live view is off.

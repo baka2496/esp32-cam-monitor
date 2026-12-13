@@ -126,7 +126,7 @@ static bool cameraInitWithFormat(pixformat_t format, framesize_t frameSize) {
     config.pin_sccb_scl = SIOC_GPIO_NUM;
     config.pin_pwdn = PWDN_GPIO_NUM;
     config.pin_reset = RESET_GPIO_NUM;
-    config.xclk_freq_hz = 10000000;
+    config.xclk_freq_hz = 20000000;
     config.pixel_format = format;
     // Allocate for the largest allowed JPEG, including later MCP resolution changes.
     config.frame_size = format == PIXFORMAT_JPEG && psramFound() ? FRAMESIZE_UXGA : frameSize;
