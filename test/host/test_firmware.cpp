@@ -57,6 +57,8 @@ camera_fb_t* esp_camera_fb_get() {
         else if(sensor.status.framesize==FRAMESIZE_XGA) { width=1024; height=768; }
         else if(sensor.status.framesize==FRAMESIZE_VGA) { width=640; height=480; }
         else if(sensor.status.framesize==FRAMESIZE_CIF) { width=400; height=296; }
+        else if(sensor.status.framesize==FRAMESIZE_HVGA) { width=480; height=320; }
+        else if(sensor.status.framesize==FRAMESIZE_QVGA) { width=320; height=240; }
         else { width=800; height=600; }
     }
     frame={pixels,gray?sizeof(pixels):size_t(1541),width,height,
@@ -733,6 +735,40 @@ static void testHermesMode() {
     std::cout<<"Hermes mode: shared bot never polled, alerts still sent, live link and presets over MCP passed\n";
 }
 
+// Live-view size: switchable at runtime, saved apart from the settings blob, photos unaffected.
+static void testStreamSize() {
+    String error; state=SchedulerState{}; preferencesData.clear(); assert(deviceControlInit(state));
+    assert(snapshot()["stream_size"]=="vga" && cameraStreamFrameSize()==FRAMESIZE_VGA);
+    const auto settingsBlob=preferencesData;
+    for(const char* bad:{"{\"stream_size\":\"uxga\"}","{\"stream_size\":1}","{\"stream_size\":\"hvga\",\"brightness\":1}",
+                         "{\"stream_size\":null}"})
+        assert(!configure("camera",bad,error));
+    assert(cameraStreamFrameSize()==FRAMESIZE_VGA && preferencesData==settingsBlob);
+    assert(configure("camera","{\"stream_size\":\"hvga\"}",error));
+    assert(snapshot()["stream_size"]=="hvga");
+    uint8_t* buffer=nullptr; size_t capacity=0,length=0;
+    assert(cameraStreamFrame(buffer,capacity,length) && sensor.status.framesize==FRAMESIZE_HVGA);
+    assert(capturePhoto(FRAMESIZE_HD)!=nullptr && sensor.status.framesize==FRAMESIZE_HD);   // photos keep full size
+    esp_camera_fb_return(&frame);
+    assert(cameraStreamFrame(buffer,capacity,length) && sensor.status.framesize==FRAMESIZE_HVGA);
+    assert(configure("camera","{\"stream_size\":\"qvga\"}",error));
+    assert(cameraStreamFrame(buffer,capacity,length) && sensor.status.framesize==FRAMESIZE_QVGA);
+    // Survives reboot; the settings blob stays readable by older firmware.
+    state=SchedulerState{}; cameraSetStreamFrameSize(FRAMESIZE_VGA); assert(deviceControlInit(state));
+    assert(snapshot()["stream_size"]=="qvga");
+    preferencesData["remote-monitor/stream_size"]={'b','a','d'};
+    state=SchedulerState{}; assert(deviceControlInit(state) && snapshot()["stream_size"]=="vga");
+    // MCP exposes the same switch and rejects anything else.
+    delay(3000);
+    auto changed=payload(mcpExchange(call("camera_configure","{\"stream_size\":\"hvga\"}")));
+    assert(changed["result"]["structuredContent"]["stream_size"]=="hvga");
+    delay(3000);
+    assert(payload(mcpExchange(call("camera_configure","{\"stream_size\":\"svga\"}")))["error"]["code"]==-32602);
+    free(buffer);
+    preferencesData.clear(); state=SchedulerState{}; assert(deviceControlInit(state));
+    std::cout<<"stream size: vga/hvga/qvga switch, saved separately, photos unaffected, MCP passed\n";
+}
+
 int main(int argc,char** argv) {
     testLightsOff();
     setupSensor();
@@ -754,7 +790,7 @@ int main(int argc,char** argv) {
         return 0;
     }
     testIdentity(); testCamera(); testSharedControl(); testMcp(); testTelegram();
-    testNightCamera(); testStreamLogic(); testNightControl(); testNightInterfaces(); testHermesMode();
+    testNightCamera(); testStreamLogic(); testNightControl(); testNightInterfaces(); testHermesMode(); testStreamSize();
     if(const char* path=getenv("DUMP_TELEGRAM")) {
         // Lets a reviewer render the real replies at phone width.
         if(FILE* out=fopen(path,"wb")) {

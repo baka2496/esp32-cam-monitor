@@ -80,6 +80,7 @@ Telegram 的 JSON 與 MCP 的 `arguments` 使用相同欄位。三個設定工�
 | 相機 | `manual_exposure` | 0＝自動曝光（預設）；1～1200＝固定曝光，越大越亮但移動越糊 |
 | 相機 | `preset` | `night`（曝光 +2、增益 128x、自動曝光）或 `day`（+1、16x）；必須單獨送 |
 | 相機 | `jpeg_quality` | 整數 8～20，預設 8；越小越清楚、檔案越大 |
+| 相機 | `stream_size` | 只影響即時影片：`vga`（640×480，預設）、`hvga`（480×320，每張小約 4 成）、`qvga`（320×240，每張小約 6 成）；必須單獨送，另外保存，舊韌體不受影響。WiFi 弱時越小越順；照片與警報仍是原尺寸 |
 | 監控 | `monitor_enabled`、`ai_enabled` | `true`／`false`，預設關閉 |
 | 監控 | `monitor_interval_sec`、`ai_interval_sec` | 整數 3～86400 秒，預設各 10 秒 |
 | 偵測 | `person_min_score`、`person_score_margin` | 數值 0～1，預設 0.7／0.2 |
@@ -89,7 +90,7 @@ Telegram 的 JSON 與 MCP 的 `arguments` 使用相同欄位。三個設定工�
 
 ### 即時影片
 
-`/live` 回傳 `http://<板子IP>:81/?key=<STREAM_TOKEN>`，用手機瀏覽器開啟即可（VGA，網路夠快時最多每秒 10 張）。影片固定用壓縮等級 15（比照片的 `jpeg_quality` 預設 8 小約 4 成），照片與警報畫質不受影響。WiFi 慢時會明顯卡頓（實測 ping 100ms 以上的網路約每秒 0.3～0.6 張）。限制：
+`/live` 回傳 `http://<板子IP>:81/?key=<STREAM_TOKEN>`，用手機瀏覽器開啟即可（預設 VGA，可用 `stream_size` 改成 HVGA／QVGA，網路夠快時最多約每秒 30 張；2026-12-14 板子在路由器旁實測 VGA 每秒 17～21 張、HVGA 22 張、QVGA 23 張）。影片固定用壓縮等級 12，照片與警報畫質不受影響。WiFi 慢時會明顯卡頓（實測 ping 100ms 以上的網路約每秒 0.3～0.6 張）。限制：
 
 - 只接受同一子網的裝置（403），密碼錯誤回 401；同時只能一個裝置看（503）。
 - 觀看時暫停定期拍照與人物偵測，`/detect` 會回報忙碌；關掉頁面即恢復。

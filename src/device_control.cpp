@@ -291,6 +291,8 @@ unsigned long remaining(unsigned long since, unsigned long duration, bool valid)
 }
 }  // namespace
 
+namespace { void loadStreamSize(); }
+
 bool deviceControlInit(SchedulerState& state) {
     if (storageOpen) preferences.end();
     storageOpen = false;
@@ -310,6 +312,7 @@ bool deviceControlInit(SchedulerState& state) {
         return false;
     }
     if (!openStorage()) return false;
+    loadStreamSize();
     if (!preferences.isKey("settings")) return true;
     const size_t length = preferences.getBytesLength("settings");
     char bytes[kSettingsBytes];
@@ -344,8 +347,53 @@ bool deviceControlInit(SchedulerState& state) {
     return true;
 }
 
+namespace {
+struct StreamSizeName { const char* name; framesize_t size; };
+constexpr StreamSizeName kStreamSizes[] = {
+    {"vga", FRAMESIZE_VGA}, {"hvga", FRAMESIZE_HVGA}, {"qvga", FRAMESIZE_QVGA}};
+
+const char* streamSizeName(framesize_t size) {
+    for (const StreamSizeName& entry : kStreamSizes) if (entry.size == size) return entry.name;
+    return "vga";
+}
+
+bool streamSizeFromName(const char* name, framesize_t& size) {
+    for (const StreamSizeName& entry : kStreamSizes) {
+        if (name && !strcmp(name, entry.name)) { size = entry.size; return true; }
+    }
+    return false;
+}
+
+// Stored under its own NVS key so the versioned settings blob (and older firmware that
+// reads it) is untouched.
+void loadStreamSize() {
+    cameraSetStreamFrameSize(kStreamFrameSize);
+    if (!openStorage() || !preferences.isKey("stream_size")) return;
+    framesize_t size;
+    if (streamSizeFromName(preferences.getString("stream_size", "").c_str(), size)) cameraSetStreamFrameSize(size);
+}
+
+bool configureStreamSize(JsonObjectConst args, String& error) {
+    framesize_t size;
+    if (args.size() != 1 || !args["stream_size"].is<const char*>() ||
+        !streamSizeFromName(args["stream_size"].as<const char*>(), size)) {
+        error = "stream_size 只能單獨設定，值為 vga、hvga 或 qvga";
+        return false;
+    }
+    if (!openStorage() || preferences.putString("stream_size", streamSizeName(size)) == 0) {
+        error = "影片尺寸保存失敗，已保留原設定";
+        return false;
+    }
+    cameraSetStreamFrameSize(size);
+    return true;
+}
+}  // namespace
+
 bool deviceConfigure(const char* group, JsonObjectConst args, SchedulerState& state, String& error) {
     error = "";
+    if (!strcmp(group, "camera") && args["stream_size"].is<JsonVariantConst>() && !args["stream_size"].isNull()) {
+        return configureStreamSize(args, error);
+    }
     const Settings before = current(state);
     Settings next = before;
     if (!patch(group, args, next)) {
@@ -408,6 +456,7 @@ void deviceStatus(JsonObject data, const SchedulerState& state) {
     data["telegram_commands"] = telegramCommandsEnabled();
     data["stream_enabled"] = streamEnabled();
     data["stream_active"] = streamActive();
+    data["stream_size"] = streamSizeName(cameraStreamFrameSize());
     data["stream_url"] = nullptr;
     if (streamEnabled()) data["stream_url"] = streamBaseUrl();
     data["brightness"] = value.brightness;

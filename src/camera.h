@@ -35,6 +35,11 @@ constexpr int kMaxManualExposure = 1200;  // OV2640 AEC lines; one full frame at
 // Live view: VGA (640x480) + quality 12 for smooth high-FPS streaming while staying clear on phones.
 constexpr framesize_t kStreamFrameSize = FRAMESIZE_VGA;
 constexpr int kStreamJpegQuality = 12;
+// Live-view size can be switched at runtime (saved separately from the settings blob):
+// "vga" 640x480 clearest (default), "hvga" 480x320 ~40% smaller frames, "qvga" 320x240
+// ~60% smaller frames. On a weak Wi-Fi link smaller frames mean more frames per second.
+framesize_t cameraStreamFrameSize();
+void cameraSetStreamFrameSize(framesize_t size);
 
 struct CameraSettings {
     int brightness = 0;
