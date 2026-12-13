@@ -24,7 +24,31 @@ import uuid
 
 import cv2
 import numpy as np
+import os
+import sys
+import torch
 from ultralytics import YOLO
+
+
+def _lower_process_priority() -> None:
+    """Keep background detection below interactive UI/mouse priority."""
+    try:
+        torch.set_num_threads(2)
+    except Exception:
+        pass
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+            handle = ctypes.windll.kernel32.GetCurrentProcess()
+            ctypes.windll.kernel32.SetPriorityClass(handle, BELOW_NORMAL_PRIORITY_CLASS)
+        except Exception:
+            pass
+    else:
+        try:
+            os.nice(10)
+        except Exception:
+            pass
 
 
 def load_config(config_path: Path) -> tuple[str, str, str]:
@@ -72,7 +96,7 @@ def detect_person(model: YOLO, jpeg_bytes: bytes, conf: float) -> tuple[float, b
     img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
     if img is None:
         return 0.0, None
-    results = model.predict(img, classes=[0], conf=conf, imgsz=640, verbose=False)
+    results = model.predict(img, classes=[0], conf=conf, imgsz=320, verbose=False)
     boxes = results[0].boxes if results else None
     if boxes is None or len(boxes) == 0:
         return 0.0, None
@@ -108,10 +132,11 @@ def main() -> None:
     parser.add_argument("--conf", type=float, default=0.45, help="Minimum confidence for person (default 0.45)")
     parser.add_argument("--confirm-frames", type=int, default=2, help="Consecutive hits before alerting (default 2)")
     parser.add_argument("--cooldown-sec", type=float, default=30.0, help="Seconds between Telegram alerts")
-    parser.add_argument("--min-interval-sec", type=float, default=0.35, help="Min seconds between inferences")
+    parser.add_argument("--min-interval-sec", type=float, default=0.6, help="Min seconds between inferences")
     parser.add_argument("--retry-sec", type=int, default=10, help="Reconnect delay after stream disconnect/busy")
     parser.add_argument("--test-frames", type=int, default=0, help="If >0, inspect N live frames and exit")
     args = parser.parse_args()
+    _lower_process_priority()
 
     stream_token, bot_token, chat_id = load_config(args.config)
     model_path = Path(args.model)
