@@ -13,9 +13,10 @@ extern const char kStreamBoundary[];
 
 // STREAM_TOKEN in config.h must be at least 16 characters; otherwise live view is off.
 bool streamEnabled();
-// Call after WiFi.mode(): modem power save delays packets until the next beacon,
-// which throttles live video. Costs some power; the board runs on USB anyway.
+// Disable modem sleep while actively streaming live video so packets are never delayed.
 void streamPrepareWiFi();
+// Re-enable light modem sleep when nobody is watching to cut idle heat and power draw.
+void streamIdleWiFi();
 // One viewer at a time: a second viewer would halve the frame rate for both.
 bool streamTryAcquire();
 void streamRelease();

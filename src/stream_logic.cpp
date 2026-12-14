@@ -29,6 +29,13 @@ void streamPrepareWiFi() {
 #endif
 }
 
+void streamIdleWiFi() {
+    WiFi.setSleep(true);
+#ifdef ESP32
+    esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+#endif
+}
+
 namespace {
 std::atomic<bool> autoSize{true};
 constexpr framesize_t kLevelSizes[kStreamLevels] = {FRAMESIZE_VGA, FRAMESIZE_HVGA, FRAMESIZE_QVGA};

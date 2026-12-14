@@ -33,8 +33,9 @@ static void connectWiFi() {
     }
 
     if (WiFi.status() == WL_CONNECTED) {
-        // Re-apply after association: Arduino-ESP32 can reset modem sleep across disconnect/begin.
-        streamPrepareWiFi();
+        // Stay cool in modem-sleep when idle; full-speed Wi-Fi turns on only while streaming.
+        if (streamActive()) streamPrepareWiFi();
+        else streamIdleWiFi();
         Serial.printf("\nWiFi connected! IP: %s\n", WiFi.localIP().toString().c_str());
     } else {
         Serial.println("\nWiFi connection failed, will retry...");
@@ -44,6 +45,7 @@ static void connectWiFi() {
 void setup() {
     // First thing: the flash and red LEDs must never light up (covert placement).
     cameraLightsOff();
+    btStop();  // Bluetooth is unused; keep its radio off to reduce heat and RF noise.
     Serial.begin(115200);
     Serial.println("\n\n=== ESP32-CAM Remote Monitor ===");
 
@@ -58,8 +60,8 @@ void setup() {
         Serial.println("WARNING: Saved settings unavailable; inspect /status");
     }
 
-    // Initialize local TFLite person detection
-    if (!personDetectInit()) {
+    // Skip boot-time TFLite person detection init unless explicitly enabled (saves ~100 KB RAM & boot heat).
+    if (schedulerState.aiEnabled && !personDetectInit()) {
         Serial.println("WARNING: Local person detection init failed");
     }
 
@@ -137,6 +139,11 @@ void loop() {
             sendMessageTelegram("❌ 定期監控失敗：" + error);
         }
         markMonitorDone(schedulerState);
+    }
+
+    // Power down the OV2640 sensor + XCLK when nobody has watched or taken a photo for 10s.
+    if (!streamActive()) {
+        cameraCheckIdle(10000);
     }
 
     delay(10);
