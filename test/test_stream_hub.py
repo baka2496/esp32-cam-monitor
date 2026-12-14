@@ -69,6 +69,13 @@ class FakeBoard:
                 time.sleep(1 / self.fps)
         self.page_requests += 1
         conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %d\r\n\r\n" % len(PAGE) + PAGE)
+        # Like the real esp_http_server: ignore "Connection: close" and keep the socket open
+        # until the client hangs up (or a while passes).
+        conn.settimeout(8.0)
+        try:
+            conn.recv(1)
+        except OSError:
+            pass
 
     def connect(self) -> socket.socket:
         return socket.create_connection(("127.0.0.1", self.port), timeout=3)
@@ -174,10 +181,20 @@ class TestStreamHub(unittest.TestCase):
     def test_page_copied_from_board_when_idle(self) -> None:
         board = FakeBoard()
         hub = Hub(board)
+        started = time.monotonic()
         self.assertTrue(hub.hub.fetch_page())
+        self.assertLess(time.monotonic() - started, 1.0, "must not wait for the board to hang up")
         self.assertEqual(board.page_requests, 1)
         read_all(hub.get(f"/?key={KEY}"))
         self.assertEqual(board.page_requests, 1, "cached copy must be reused")
+
+    def test_page_opens_quickly_on_first_visit(self) -> None:
+        board = FakeBoard()
+        hub = Hub(board)
+        started = time.monotonic()
+        page = read_all(hub.get(f"/?key={KEY}"), seconds=8.0)
+        self.assertLess(time.monotonic() - started, 1.0, "phone page took too long to open")
+        self.assertIn(PAGE[:20], page, "board's page should be served, not the fallback")
 
     def test_upstream_released_after_last_viewer_leaves(self) -> None:
         board = FakeBoard()

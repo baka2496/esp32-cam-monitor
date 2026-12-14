@@ -130,8 +130,15 @@ class StreamHub:
         try:
             sock.settimeout(5.0)
             sock.sendall(f"GET /?key={self._key} HTTP/1.1\r\nHost: esp32\r\nConnection: close\r\n\r\n".encode())
+            # esp_http_server ignores "Connection: close" and keeps the socket open, so stop
+            # once Content-Length bytes have arrived instead of waiting for the board to hang up.
             data = b""
             while True:
+                head, sep, body = data.partition(b"\r\n\r\n")
+                if sep:
+                    length = re.search(rb"(?im)^content-length:\s*(\d+)", head)
+                    if length and len(body) >= int(length.group(1)):
+                        break
                 chunk = sock.recv(16384)
                 if not chunk:
                     break
