@@ -121,7 +121,7 @@ esp_err_t streamHandler(httpd_req_t* req) {
             const unsigned long periodMs = afterSend - lastDelivered;
             const float averageBefore = adapter.averageMs();
             const int level = adapter.onFrame(periodMs, afterSend);
-            if (sentFrames % 50 == 0) Serial.printf("Live stream auto: level %d, avg %.0f ms/frame\n", level, adapter.averageMs());
+            if (sentFrames % 50 == 0) Serial.printf("Live stream auto: level %d, avg %.0f ms/frame, bad frames dropped %lu\n", level, adapter.averageMs(), cameraStreamBadFrames());
             if (level != before) {
                 cameraSetStreamFrameSize(streamLevelSize(level));
                 Serial.printf("Live stream auto size: level %d -> %d (avg %.0f ms/frame)\n", before, level, averageBefore);
