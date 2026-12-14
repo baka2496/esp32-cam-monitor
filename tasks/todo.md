@@ -40,6 +40,7 @@ Telegram / POST /mcp → 認證與驗證 → device_control → 相機／偵測�
 ## 待辦
 - 2026-12-05 Hermes 共用 Bot：`TELEGRAM_COMMANDS 0` = 只發送不收訊息（不呼叫 getUpdates），指令改由 Hermes 透過 MCP；host check `Hermes mode` 防回歸（拿掉保護即失敗）。
 - 2026-12-08 實機（COM4，`esp32cam-6809472d6c60`，192.168.1.116）：開機通知、Hermes 拍照／即時影片連結／夜間模式皆通過。影片改用獨立壓縮等級 15，並修好 WiFi 連線後再關省電（`esp_wifi_set_ps(WIFI_PS_NONE)`）、串流合併單一 chunk + `TCP_NODELAY`、切進串流丟棄舊畫質幀。實機拆解耗時確認板子取像僅 65ms，瓶頸在網路傳送（當時電腦→路由器 ping 885～1005ms，吞吐由 5.7KB/s 升至 9.6KB/s），且夜間 128x 增益畫面出現紅綠水平條紋讓單張膨脹至 46KB（正常乾淨畫面約 8～12KB）。
+- 2026-12-13 電腦端影片分享（一份板子影片分給觀看者／YOLO／錄影）＋ YOLO 人物通知開關（Hermes MCP `127.0.0.1:8183`）。實測板子 Wi‑Fi -77 dBm、每秒 1～12 張，瓶頸在 Wi‑Fi。
 - [ ] 實機燒錄夜間版：確認全程無燈、`/night` 暗處畫質、`/live` 手機觀看、延長排線穩定度。
 - [ ] 燒錄後用 `hermes mcp add esp32cam --url http://<IP>/mcp --auth header` 接上 Hermes，並在 Telegram 實測。
 - [ ] 從真人 Telegram 帳號逐條送入所有新指令（目前以真實 router + Bot 替身驗證）。
@@ -49,3 +50,4 @@ Telegram / POST /mcp → 認證與驗證 → device_control → 相機／偵測�
 - TinyML 準度有限（遠距／暗處／雜物易誤判）；警報 JPEG ≠ 模型輸入幀；固定對焦。
 - `setInsecure()` 不驗 TLS 憑證（家用簡化）；MCP 為區網預共享金鑰 HTTP，未加密、無 OAuth，勿轉發上網。
 - monitor + AI 皆短間隔時仍會忙碌，同步工作會讓其他請求等待。
+- 2026-12-14 曾出現一次鏡頭整面彩色橫條紋（照片與影片都是），軟重開即恢復；連續切換尺寸 30 次、自動模式 6 分鐘都未重現，原因未確認（疑長時間高負載或發熱）。

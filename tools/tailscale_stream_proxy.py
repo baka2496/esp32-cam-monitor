@@ -1,9 +1,19 @@
-"""Lightweight local TCP proxy to expose an ESP32-CAM live stream over Tailscale Serve.
+"""Local stream hub for the ESP32-CAM live view (Tailscale Serve + YOLO watcher + recorder).
 
-Binds ONLY to 127.0.0.1 (never public interfaces), resolves the ESP32-CAM by mDNS
-hostname with a fallback IP, and forwards raw TCP bytes with TCP_NODELAY so MJPEG
-streams have zero extra buffering and closing the viewer immediately releases the
-ESP32 single-viewer lock.
+The board serves ONE viewer at a time over a weak Wi-Fi link. This hub keeps a single
+upstream MJPEG connection to the board and fans every frame out to all local clients:
+human viewers (browser through Tailscale Serve), the YOLO person watcher and the loop
+recorder. Nobody preempts anybody, person alerts keep working while you watch, and only
+one copy of the video crosses the Wi-Fi.
+
+- Binds ONLY to 127.0.0.1 (never public interfaces).
+- Checks the stream key from src/config.h locally (401 otherwise); the board never sees
+  browser headers (its server rejects large header blocks with 431).
+- Serves the viewer page from a copy fetched from the board while it is idle, because the
+  board's single-threaded web server cannot answer while it is streaming.
+- Slow clients skip frames instead of buffering, so the picture never lags behind.
+- Connects upstream only while someone is subscribed; disconnects shortly after the last
+  client leaves so the board's Wi-Fi is free for Telegram/MCP.
 
 Usage:
     py tools/tailscale_stream_proxy.py
@@ -12,87 +22,213 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hmac
+from pathlib import Path
 import re
 import socket
 import threading
 import time
+from urllib.parse import parse_qs, urlsplit
 
-_RECORDER_LOCK = threading.Lock()
-_RECORDER_SOCKETS: set[socket.socket] = set()
+BOUNDARY = b"frame"
+MAX_FRAME_BYTES = 512 * 1024
+FALLBACK_PAGE = (
+    "<!DOCTYPE html><html lang=\"zh-Hant\"><head><meta charset=\"utf-8\">"
+    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+    "<meta name=\"referrer\" content=\"no-referrer\"><title>即時影片</title>"
+    "<style>body{margin:0;background:#111;color:#eee;font-family:system-ui,sans-serif}"
+    "img{display:block;width:100%;max-width:960px;margin:0 auto}</style></head><body>"
+    "<img id=\"v\" alt=\"即時影片畫面\"><script>var v=document.getElementById('v');"
+    "function go(){v.src='/stream'+location.search+(location.search?'&':'?')+'t='+Date.now();}"
+    "v.onerror=function(){setTimeout(go,2000)};go();</script></body></html>"
+).encode("utf-8")
 
 
-def _preempt_recorders() -> bool:
-    """Close any active background recorder connections so a human viewer gets priority."""
-    with _RECORDER_LOCK:
-        targets = list(_RECORDER_SOCKETS)
-        _RECORDER_SOCKETS.clear()
-    if not targets:
-        return False
-    for sock in targets:
+def log(message: str) -> None:
+    print(f"[{time.strftime('%H:%M:%S')}] {message}", flush=True)
+
+
+def load_stream_key(config_path: Path) -> str:
+    match = re.search(r'#define\s+STREAM_TOKEN\s+"([^"]+)"', config_path.read_text(encoding="utf-8"))
+    if not match:
+        raise RuntimeError(f"STREAM_TOKEN not found in {config_path}")
+    return match.group(1)
+
+
+def split_jpegs(buffer: bytearray) -> list[bytes]:
+    """Remove and return every complete JPEG (SOI..EOI) in buffer; keep the partial tail."""
+    frames: list[bytes] = []
+    while True:
+        start = buffer.find(b"\xff\xd8")
+        if start == -1:
+            if len(buffer) > MAX_FRAME_BYTES:
+                buffer.clear()
+            return frames
+        end = buffer.find(b"\xff\xd9", start + 2)
+        if end == -1:
+            if start > 0:
+                del buffer[:start]
+            if len(buffer) > MAX_FRAME_BYTES:
+                buffer.clear()
+            return frames
+        frames.append(bytes(buffer[start : end + 2]))
+        del buffer[: end + 2]
+
+
+class StreamHub:
+    """One upstream board connection shared by any number of local subscribers."""
+
+    def __init__(self, connect, key: str, idle_close_sec: float = 5.0, retry_sec: float = 1.0) -> None:
+        self._connect = connect  # () -> connected socket to the board's stream port
+        self._key = key
+        self._idle_close_sec = idle_close_sec
+        self._retry_sec = retry_sec
+        self._cond = threading.Condition()
+        self._frame: bytes | None = None
+        self._seq = 0
+        self._subscribers = 0
+        self._thread: threading.Thread | None = None
+        self.upstream_connections = 0  # for tests / status
+        self.page: bytes | None = None
+
+    # ---- subscriber side -------------------------------------------------------------
+    def subscribe(self) -> None:
+        with self._cond:
+            self._subscribers += 1
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._run, daemon=True)
+                self._thread.start()
+
+    def unsubscribe(self) -> None:
+        with self._cond:
+            self._subscribers = max(0, self._subscribers - 1)
+            self._cond.notify_all()
+
+    def wait_frame(self, after_seq: int, timeout: float) -> tuple[int, bytes | None]:
+        """Newest frame with seq > after_seq (skipping older ones), or (after_seq, None)."""
+        with self._cond:
+            self._cond.wait_for(lambda: self._seq > after_seq, timeout=timeout)
+            if self._seq > after_seq:
+                return self._seq, self._frame
+            return after_seq, None
+
+    @property
+    def subscribers(self) -> int:
+        with self._cond:
+            return self._subscribers
+
+    # ---- upstream side ---------------------------------------------------------------
+    def fetch_page(self) -> bool:
+        """Copy the viewer page from the board; only possible while the hub is idle."""
+        with self._cond:
+            if self._thread is not None and self._thread.is_alive():
+                return self.page is not None
         try:
-            sock.shutdown(socket.SHUT_RDWR)
+            sock = self._connect()
         except OSError:
-            pass
+            return False
         try:
+            sock.settimeout(5.0)
+            sock.sendall(f"GET /?key={self._key} HTTP/1.1\r\nHost: esp32\r\nConnection: close\r\n\r\n".encode())
+            # esp_http_server ignores "Connection: close" and keeps the socket open, so stop
+            # once Content-Length bytes have arrived instead of waiting for the board to hang up.
+            data = b""
+            while True:
+                head, sep, body = data.partition(b"\r\n\r\n")
+                if sep:
+                    length = re.search(rb"(?im)^content-length:\s*(\d+)", head)
+                    if length and len(body) >= int(length.group(1)):
+                        break
+                chunk = sock.recv(16384)
+                if not chunk:
+                    break
+                data += chunk
+        except OSError:
+            return False
+        finally:
             sock.close()
-        except OSError:
-            pass
-    return True
+        head, _, body = data.partition(b"\r\n\r\n")
+        if not head.startswith(b"HTTP/1.1 200") or b"<html" not in body.lower():
+            return False
+        self.page = body.replace("同時只能一個裝置觀看；觀看時暫停人物偵測與定期拍照，關掉這個頁面就會恢復。".encode(),
+                                 "可多個裝置同時觀看；人物偵測與錄影照常進行。".encode())
+        return True
 
+    def _idle_expired(self, since: float | None) -> bool:
+        return since is not None and time.monotonic() - since >= self._idle_close_sec
 
-def resolve_target(host: str, fallback_ip: str, port: int, timeout: float = 3.0) -> socket.socket:
-    candidates = [host]
-    if fallback_ip and fallback_ip != host:
-        candidates.append(fallback_ip)
-    last_err: Exception | None = None
-    for candidate in candidates:
-        try:
-            sock = socket.create_connection((candidate, port), timeout=timeout)
-            sock.settimeout(None)
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            return sock
-        except OSError as exc:
-            last_err = exc
-    raise OSError(f"Cannot reach ESP32-CAM at {candidates}:{port} ({last_err})")
-
-
-def close_both(*socks: socket.socket | None) -> None:
-    for sock in socks:
-        if sock is not None:
+    def _run(self) -> None:
+        idle_since: float | None = None
+        while True:
+            with self._cond:
+                if self._subscribers == 0:
+                    idle_since = idle_since or time.monotonic()
+                    if self._idle_expired(idle_since):
+                        self._thread = None
+                        return
+                else:
+                    idle_since = None
             try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
+                sock = self._connect()
+            except OSError as exc:
+                log(f"Board unreachable ({exc}); retry in {self._retry_sec:g}s")
+                time.sleep(self._retry_sec)
+                continue
+            self.upstream_connections += 1
             try:
-                sock.close()
-            except OSError:
-                pass
+                idle_since = self._pump(sock)
+            except OSError as exc:
+                log(f"Upstream stream ended ({exc})")
+            finally:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            with self._cond:
+                if self._subscribers == 0 and self._idle_expired(idle_since):
+                    self._thread = None
+                    return
+            time.sleep(self._retry_sec)
+
+    def _pump(self, sock: socket.socket) -> float | None:
+        sock.settimeout(10.0)
+        sock.sendall(f"GET /stream?key={self._key} HTTP/1.1\r\nHost: esp32\r\nConnection: close\r\n\r\n".encode())
+        buffer = bytearray()
+        header_done = False
+        idle_since: float | None = None
+        while True:
+            with self._cond:
+                if self._subscribers == 0:
+                    idle_since = idle_since or time.monotonic()
+                    if self._idle_expired(idle_since):
+                        return idle_since
+                else:
+                    idle_since = None
+            try:
+                chunk = sock.recv(32768)
+            except socket.timeout:
+                raise OSError("no data from board for 10 s")
+            if not chunk:
+                return idle_since
+            buffer += chunk
+            if not header_done:
+                head_end = buffer.find(b"\r\n\r\n")
+                if head_end == -1:
+                    continue
+                status = bytes(buffer[: buffer.find(b"\r\n")])
+                if b" 200" not in status:
+                    raise OSError(f"board answered {status.decode('latin-1', 'replace')}")
+                del buffer[: head_end + 4]
+                header_done = True
+            frames = split_jpegs(buffer)
+            if frames:
+                with self._cond:
+                    self._frame = frames[-1]
+                    self._seq += 1
+                    self._cond.notify_all()
 
 
-def pipe(src: socket.socket, dst: socket.socket, done: threading.Event) -> None:
-    try:
-        while not done.is_set():
-            data = src.recv(16384)
-            if not data:
-                break
-            dst.sendall(data)
-    except OSError:
-        pass
-    finally:
-        # Either side closing (especially the browser closing a live MJPEG stream)
-        # must immediately tear down both sockets so the ESP32 releases its viewer lock.
-        done.set()
-        close_both(src, dst)
-
-
-def read_http_request_line(client: socket.socket, max_bytes: int = 16384) -> bytes | None:
-    """Read the incoming HTTP request header block and return only the request line.
-
-    ESP32's esp_http_server has a strict ~512-byte header limit; browsers plus
-    Tailscale Serve headers (User-Agent, Cookie, Sec-*, Tailscale-User-*) easily
-    exceed it and trigger HTTP 431. The ESP32 stream server only needs the
-    request line (path + ?key=...) and a short Host/Connection header.
-    """
+def read_request(client: socket.socket, max_bytes: int = 16384) -> bytes | None:
     client.settimeout(5.0)
     buf = b""
     try:
@@ -106,156 +242,129 @@ def read_http_request_line(client: socket.socket, max_bytes: int = 16384) -> byt
     finally:
         client.settimeout(None)
     end = buf.find(b"\r\n")
-    if end <= 0:
-        return None
-    return buf[:end]
+    return buf[:end] if end > 0 else None
 
 
-def watch_client_close(client: socket.socket, upstream: socket.socket, done: threading.Event) -> None:
-    """Detect browser disconnect without forwarding pipelined/keep-alive requests."""
+def send_simple(client: socket.socket, status: str, body: bytes, content_type: str = "text/plain; charset=utf-8") -> None:
+    head = (
+        f"HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {len(body)}\r\n"
+        "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n"
+    ).encode()
+    client.sendall(head + body)
+
+
+def key_ok(query: dict[str, list[str]], key: str) -> bool:
+    given = (query.get("key") or [""])[0]
+    return bool(given) and hmac.compare_digest(given.encode(), key.encode())
+
+
+def stream_to_client(client: socket.socket, hub: StreamHub) -> None:
+    # A small send buffer keeps at most a frame or two queued for a slow viewer; newer
+    # frames replace older ones in the hub instead of piling up behind the socket.
+    client.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 64 * 1024)
+    hub.subscribe()
     try:
-        while not done.is_set():
-            data = client.recv(1024)
-            if not data:
-                break
+        client.sendall(
+            b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace;boundary=" + BOUNDARY
+            + b"\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        )
+        client.settimeout(15.0)
+        seq = 0
+        while True:
+            seq, frame = hub.wait_frame(seq, timeout=15.0)
+            if frame is None:
+                continue  # board slow or reconnecting; keep the viewer open
+            client.sendall(
+                b"--" + BOUNDARY + b"\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                + str(len(frame)).encode() + b"\r\n\r\n" + frame + b"\r\n"
+            )
     except OSError:
         pass
     finally:
-        done.set()
-        close_both(client, upstream)
+        hub.unsubscribe()
 
 
-def forward_response(upstream: socket.socket, client: socket.socket, done: threading.Event) -> None:
-    """Forward HTTP response from ESP32, injecting Connection: close so Tailscale
-    Serve never reuses the socket for a second request, and close promptly once a
-    fixed-length body (like the HTML page) finishes.
-    """
-    buf = b""
-    try:
-        while b"\r\n\r\n" not in buf and len(buf) < 8192 and not done.is_set():
-            chunk = upstream.recv(4096)
-            if not chunk:
-                break
-            buf += chunk
-        sep = buf.find(b"\r\n\r\n")
-        if sep == -1:
-            if buf:
-                client.sendall(buf)
-            return
-        head = buf[:sep]
-        rest = buf[sep + 4 :]
-        # Inject Connection: close if absent so Go's ReverseProxy opens a fresh socket per request.
-        if b"\r\nconnection:" not in head.lower():
-            head = head + b"\r\nConnection: close"
-        client.sendall(head + b"\r\n\r\n")
-        if rest:
-            client.sendall(rest)
-
-        # If ESP32 gave an explicit Content-Length (HTML/error page), stop right after body finishes.
-        content_length: int | None = None
-        for line in head.split(b"\r\n")[1:]:
-            if line.lower().startswith(b"content-length:"):
-                try:
-                    content_length = int(line.split(b":", 1)[1].strip())
-                except ValueError:
-                    content_length = None
-                break
-
-        sent_body = len(rest)
-        while not done.is_set():
-            if content_length is not None and sent_body >= content_length:
-                break
-            data = upstream.recv(16384)
-            if not data:
-                break
-            client.sendall(data)
-            sent_body += len(data)
-    except OSError:
-        pass
-    finally:
-        done.set()
-        close_both(upstream, client)
-
-
-def handle_client(client: socket.socket, target_host: str, fallback_ip: str, target_port: int) -> None:
+def handle_client(client: socket.socket, hub: StreamHub, key: str) -> None:
     client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    upstream: socket.socket | None = None
-    is_recorder = False
     try:
-        request_line = read_http_request_line(client)
+        request_line = read_request(client)
         if not request_line:
             return
-        is_recorder = b"recorder=1" in request_line
-        if is_recorder:
-            # Strip internal marker before forwarding to ESP32.
-            request_line = re.sub(rb"[&?]recorder=1", b"", request_line)
-        else:
-            # ESP32's esp_http_server is single-threaded: preempt the background recorder
-            # on ANY human request (including GET / HTML page), not just /stream.
-            if _preempt_recorders():
-                time.sleep(0.8)
-        upstream = resolve_target(target_host, fallback_ip, target_port)
-        if is_recorder:
-            with _RECORDER_LOCK:
-                _RECORDER_SOCKETS.add(upstream)
-        minimal_req = (
-            request_line
-            + f"\r\nHost: {fallback_ip}:{target_port}\r\nConnection: close\r\n\r\n".encode("ascii")
-        )
-        upstream.sendall(minimal_req)
-        done = threading.Event()
-        t1 = threading.Thread(target=watch_client_close, args=(client, upstream, done), daemon=True)
-        t2 = threading.Thread(target=forward_response, args=(upstream, client, done), daemon=True)
-        t1.start()
-        t2.start()
-        t2.join()
-        done.set()
-        close_both(upstream, client)
-        t1.join(timeout=1.0)
+        parts = request_line.decode("latin-1", "replace").split(" ")
+        if len(parts) < 2 or parts[0] != "GET":
+            send_simple(client, "405 Method Not Allowed", "只支援 GET。\n".encode())
+            return
+        url = urlsplit(parts[1])
+        query = parse_qs(url.query)
+        if url.path not in ("/", "/stream"):
+            send_simple(client, "404 Not Found", "找不到頁面。\n".encode())
+            return
+        if not key_ok(query, key):
+            send_simple(client, "401 Unauthorized", "觀看密碼錯誤。\n".encode())
+            return
+        if url.path == "/stream":
+            stream_to_client(client, hub)
+            return
+        if hub.page is None:
+            hub.fetch_page()
+        send_simple(client, "200 OK", hub.page or FALLBACK_PAGE, "text/html; charset=utf-8")
     except OSError:
+        pass
+    finally:
         try:
-            msg = (
-                "HTTP/1.1 502 Bad Gateway\r\n"
-                "Content-Type: text/plain; charset=utf-8\r\n"
-                "Connection: close\r\n\r\n"
-                "無法連到家裡的 ESP32-CAM，請確認板子有開機且連上 WiFi。\r\n"
-            ).encode("utf-8")
-            client.sendall(msg)
+            client.close()
         except OSError:
             pass
-    finally:
-        if is_recorder and upstream is not None:
-            with _RECORDER_LOCK:
-                _RECORDER_SOCKETS.discard(upstream)
-        close_both(upstream, client)
+
+
+def make_connector(host: str, fallback_ip: str, port: int, timeout: float = 3.0):
+    def connect() -> socket.socket:
+        last_err: Exception | None = None
+        for candidate in dict.fromkeys([host, fallback_ip]):
+            if not candidate:
+                continue
+            try:
+                sock = socket.create_connection((candidate, port), timeout=timeout)
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                return sock
+            except OSError as exc:
+                last_err = exc
+        raise OSError(f"cannot reach ESP32-CAM at {host}/{fallback_ip}:{port} ({last_err})")
+
+    return connect
+
+
+def serve(server: socket.socket, hub: StreamHub, key: str) -> None:
+    while True:
+        client, _ = server.accept()
+        threading.Thread(target=handle_client, args=(client, hub, key), daemon=True).start()
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Local TCP proxy for ESP32-CAM Tailscale Serve.")
+    repo_root = Path(__file__).resolve().parents[1]
+    parser = argparse.ArgumentParser(description="Local ESP32-CAM stream hub for Tailscale Serve.")
     parser.add_argument("--listen-host", default="127.0.0.1")
     parser.add_argument("--listen-port", type=int, default=8181)
     parser.add_argument("--target-host", default="esp32cam-6809472d6c60.local")
     parser.add_argument("--fallback-ip", default="192.168.50.88")
     parser.add_argument("--target-port", type=int, default=81)
+    parser.add_argument("--config", type=Path, default=repo_root / "src" / "config.h")
     args = parser.parse_args()
+    if args.listen_host not in ("127.0.0.1", "localhost", "::1"):
+        raise SystemExit("Refusing to listen on a non-loopback address.")
+
+    key = load_stream_key(args.config)
+    hub = StreamHub(make_connector(args.target_host, args.fallback_ip, args.target_port), key)
+    hub.fetch_page()
 
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server.bind((args.listen_host, args.listen_port))
     server.listen(16)
-    print(
-        f"[{time.strftime('%H:%M:%S')}] ESP32-CAM proxy listening on "
-        f"{args.listen_host}:{args.listen_port} -> {args.target_host} (fallback {args.fallback_ip}):{args.target_port}",
-        flush=True,
-    )
+    log(f"ESP32-CAM stream hub on {args.listen_host}:{args.listen_port} -> "
+        f"{args.target_host} (fallback {args.fallback_ip}):{args.target_port}; page cached={hub.page is not None}")
     try:
-        while True:
-            client, _ = server.accept()
-            threading.Thread(
-                target=handle_client,
-                args=(client, args.target_host, args.fallback_ip, args.target_port),
-                daemon=True,
-            ).start()
+        serve(server, hub, key)
     except KeyboardInterrupt:
         pass
     finally:

@@ -18,6 +18,15 @@ public:
         if(found==preferencesData.end()) return 0;
         const size_t n=std::min(maximum,found->second.size()); memcpy(value,found->second.data(),n); return n;
     }
+    String getString(const char* key,const String& fallback="") const {
+        auto found=preferencesData.find(prefix+key);
+        if(preferencesFailRead||found==preferencesData.end()) return fallback;
+        return String(std::string(found->second.begin(),found->second.end()));
+    }
+    size_t putString(const char* key,const String& value) {
+        if(preferencesFailSave) return 0;
+        preferencesData[prefix+key]=std::vector<uint8_t>(value.begin(),value.end()); ++preferencesWrites; return value.size();
+    }
     size_t putBytes(const char* key,const void* value,size_t size) {
         if(preferencesFailSave) return 0;
         const auto* bytes=static_cast<const uint8_t*>(value);

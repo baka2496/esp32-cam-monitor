@@ -57,6 +57,8 @@ camera_fb_t* esp_camera_fb_get() {
         else if(sensor.status.framesize==FRAMESIZE_XGA) { width=1024; height=768; }
         else if(sensor.status.framesize==FRAMESIZE_VGA) { width=640; height=480; }
         else if(sensor.status.framesize==FRAMESIZE_CIF) { width=400; height=296; }
+        else if(sensor.status.framesize==FRAMESIZE_HVGA) { width=480; height=320; }
+        else if(sensor.status.framesize==FRAMESIZE_QVGA) { width=320; height=240; }
         else { width=800; height=600; }
     }
     frame={pixels,gray?sizeof(pixels):size_t(1541),width,height,
@@ -733,6 +735,108 @@ static void testHermesMode() {
     std::cout<<"Hermes mode: shared bot never polled, alerts still sent, live link and presets over MCP passed\n";
 }
 
+// Live-view size: switchable at runtime, saved apart from the settings blob, photos unaffected.
+static void testStreamSize() {
+    String error; state=SchedulerState{}; preferencesData.clear(); assert(deviceControlInit(state));
+    assert(snapshot()["stream_size"]=="auto" && snapshot()["stream_size_active"]=="vga" && cameraStreamFrameSize()==FRAMESIZE_VGA);
+    const auto settingsBlob=preferencesData;
+    for(const char* bad:{"{\"stream_size\":\"uxga\"}","{\"stream_size\":1}","{\"stream_size\":\"hvga\",\"brightness\":1}",
+                         "{\"stream_size\":null}"})
+        assert(!configure("camera",bad,error));
+    assert(cameraStreamFrameSize()==FRAMESIZE_VGA && preferencesData==settingsBlob);
+    assert(configure("camera","{\"stream_size\":\"hvga\"}",error));
+    assert(snapshot()["stream_size"]=="hvga");
+    uint8_t* buffer=nullptr; size_t capacity=0,length=0;
+    assert(cameraStreamFrame(buffer,capacity,length) && sensor.status.framesize==FRAMESIZE_HVGA);
+    assert(capturePhoto(FRAMESIZE_HD)!=nullptr && sensor.status.framesize==FRAMESIZE_HD);   // photos keep full size
+    esp_camera_fb_return(&frame);
+    assert(cameraStreamFrame(buffer,capacity,length) && sensor.status.framesize==FRAMESIZE_HVGA);
+    assert(configure("camera","{\"stream_size\":\"qvga\"}",error));
+    assert(cameraStreamFrame(buffer,capacity,length) && sensor.status.framesize==FRAMESIZE_QVGA);
+    // Survives reboot; the settings blob stays readable by older firmware.
+    state=SchedulerState{}; cameraSetStreamFrameSize(FRAMESIZE_VGA); assert(deviceControlInit(state));
+    assert(snapshot()["stream_size"]=="qvga" && !streamAutoSize());
+    // Back to auto: saved, keeps the current size until speed says otherwise.
+    assert(configure("camera","{\"stream_size\":\"auto\"}",error) && streamAutoSize());
+    assert(snapshot()["stream_size"]=="auto" && snapshot()["stream_size_active"]=="qvga");
+    state=SchedulerState{}; streamSetAutoSize(false); assert(deviceControlInit(state) && streamAutoSize());
+    preferencesData["remote-monitor/stream_size"]={'b','a','d'};
+    state=SchedulerState{}; assert(deviceControlInit(state) && snapshot()["stream_size"]=="auto");
+    // MCP exposes the same switch and rejects anything else.
+    delay(3000);
+    auto changed=payload(mcpExchange(call("camera_configure","{\"stream_size\":\"hvga\"}")));
+    assert(changed["result"]["structuredContent"]["stream_size"]=="hvga");
+    delay(3000);
+    assert(payload(mcpExchange(call("camera_configure","{\"stream_size\":\"svga\"}")))["error"]["code"]==-32602);
+    free(buffer);
+    preferencesData.clear(); state=SchedulerState{}; assert(deviceControlInit(state));
+    std::cout<<"stream size: vga/hvga/qvga switch, saved separately, photos unaffected, MCP passed\n";
+}
+
+// Automatic size: shrink only after sustained slow frames, grow only when the bigger size
+// would still be fast, never past the ends, and one late frame must not flip it.
+static void testStreamAdapter() {
+    assert(streamLevelSize(0)==FRAMESIZE_VGA && streamLevelSize(1)==FRAMESIZE_HVGA && streamLevelSize(2)==FRAMESIZE_QVGA);
+    assert(streamLevelSize(-1)==FRAMESIZE_VGA && streamLevelSize(9)==FRAMESIZE_QVGA);
+    assert(streamSizeLevel(FRAMESIZE_HVGA)==1 && streamSizeLevel(FRAMESIZE_UXGA)==0);
+    StreamAdapter a; unsigned long t=1000; a.reset(0,t);
+    // Fast link: stays VGA.
+    for(int i=0;i<300;++i) assert(a.onFrame(40,t+=40)==0);
+    // One late frame: no change.
+    assert(a.onFrame(400,t+=400)==0);
+    for(int i=0;i<20;++i) assert(a.onFrame(40,t+=40)==0);
+    // Slow link: shrinks, but not before about 2 seconds of slowness.
+    const unsigned long slowStart=t; int level=0;
+    while(level==0) { level=a.onFrame(200,t+=200); assert(t-slowStart<4000); }
+    assert(level==1 && t-slowStart>=kStreamShrinkAfterMs);
+    // Still slow: next step, then it stops at the smallest size.
+    for(int i=0;i<200;++i) level=a.onFrame(200,t+=200);
+    assert(level==2 && a.level()==2);
+    // Medium link at QVGA (~9 fps): not smooth enough to try a bigger size.
+    for(int i=0;i<300;++i) assert(a.onFrame(110,t+=110)==2);
+    // Good link: grows back one step at a time, only after about 6 seconds.
+    const unsigned long fastStart=t; level=2;
+    while(level==2) { level=a.onFrame(20,t+=20); assert(t-fastStart<10000); }
+    assert(level==1 && t-fastStart>=kStreamGrowAfterMs);
+    for(int i=0;i<1000;++i) level=a.onFrame(20,t+=20);
+    assert(level==0);
+    // Jittery slow link (mostly 200 ms, an occasional quick frame) must still shrink.
+    a.reset(0,t); level=0;
+    for(int i=0;i<200 && level==0;++i) level=a.onFrame(i%8==7?20:200,t+=(i%8==7?20:200));
+    assert(level==1);
+    a.reset(0,t);
+    // Failed probes back off: link fine at QVGA (60 ms) but bigger sizes are slow (200 ms).
+    // Each failed try doubles the wait (6 s, 12 s, 24 s ...), capped at 2 minutes.
+    a.reset(2,t); std::vector<unsigned long> waits; unsigned long qvgaSince=t;
+    for(int i=0;i<40000 && waits.size()<7;++i) {
+        const int before=a.level();
+        const unsigned long ms=before==2?60:200;
+        const int after=a.onFrame(ms,t+=ms);
+        if(before==2 && after==1) waits.push_back(t-qvgaSince);
+        if(after==2 && before==1) qvgaSince=t;
+    }
+    assert(waits.size()==7);
+    for(size_t i=0;i<waits.size();++i) {
+        const unsigned long want=std::min<unsigned long>(kStreamGrowAfterMs<<i,kStreamMaxGrowWaitMs);
+        assert(waits[i]>=want && waits[i]<want+1500);
+    }
+    // Good link everywhere: climbs QVGA -> HVGA -> VGA in about two grow steps.
+    a.reset(2,t); const unsigned long climbAt=t;
+    while(a.level()>0) { a.onFrame(40,t+=40); assert(t-climbAt<2*kStreamGrowAfterMs+1000); }
+    // After failed probes the wait is long (48 s); once a probe succeeds it is back to normal,
+    // so the next step up does not wait 48 s again.
+    a.reset(2,t);
+    for(int fails=0;fails<3;) { const int before=a.level(); const unsigned long ms=before==2?60:200;
+        if(a.onFrame(ms,t+=ms)==2 && before==1) ++fails; }
+    while(a.level()==2) a.onFrame(40,t+=40);   // link now good everywhere: HVGA probe succeeds
+    const unsigned long hvgaAt=t;
+    while(a.level()==1) { a.onFrame(40,t+=40); assert(t-hvgaAt<kStreamProbeWindowMs+2000); }
+    assert(a.level()==0);
+    // No flapping right at the thresholds: ~VGA 80 ms neither shrinks nor grows.
+    for(int i=0;i<500;++i) assert(a.onFrame(80,t+=80)==0);
+    std::cout<<"stream adapter: shrinks on sustained slowness, grows back, ignores one late frame, no flapping\n";
+}
+
 int main(int argc,char** argv) {
     testLightsOff();
     setupSensor();
@@ -754,7 +858,7 @@ int main(int argc,char** argv) {
         return 0;
     }
     testIdentity(); testCamera(); testSharedControl(); testMcp(); testTelegram();
-    testNightCamera(); testStreamLogic(); testNightControl(); testNightInterfaces(); testHermesMode();
+    testNightCamera(); testStreamLogic(); testNightControl(); testNightInterfaces(); testHermesMode(); testStreamSize(); testStreamAdapter();
     if(const char* path=getenv("DUMP_TELEGRAM")) {
         // Lets a reviewer render the real replies at phone width.
         if(FILE* out=fopen(path,"wb")) {

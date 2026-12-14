@@ -80,6 +80,7 @@ Telegram 的 JSON 與 MCP 的 `arguments` 使用相同欄位。三個設定工�
 | 相機 | `manual_exposure` | 0＝自動曝光（預設）；1～1200＝固定曝光，越大越亮但移動越糊 |
 | 相機 | `preset` | `night`（曝光 +2、增益 128x、自動曝光）或 `day`（+1、16x）；必須單獨送 |
 | 相機 | `jpeg_quality` | 整數 8～20，預設 8；越小越清楚、檔案越大 |
+| 相機 | `stream_size` | 只影響即時影片：`auto`（預設，自動）、`vga`（640×480）、`hvga`（480×320，每張小約 4 成）、`qvga`（320×240，每張小約 6 成）；必須單獨送，另外保存，舊韌體不受影響。照片與警報仍是原尺寸 |
 | 監控 | `monitor_enabled`、`ai_enabled` | `true`／`false`，預設關閉 |
 | 監控 | `monitor_interval_sec`、`ai_interval_sec` | 整數 3～86400 秒，預設各 10 秒 |
 | 偵測 | `person_min_score`、`person_score_margin` | 數值 0～1，預設 0.7／0.2 |
@@ -89,7 +90,7 @@ Telegram 的 JSON 與 MCP 的 `arguments` 使用相同欄位。三個設定工�
 
 ### 即時影片
 
-`/live` 回傳 `http://<板子IP>:81/?key=<STREAM_TOKEN>`，用手機瀏覽器開啟即可（VGA，網路夠快時最多每秒 10 張）。影片固定用壓縮等級 15（比照片的 `jpeg_quality` 預設 8 小約 4 成），照片與警報畫質不受影響。WiFi 慢時會明顯卡頓（實測 ping 100ms 以上的網路約每秒 0.3～0.6 張）。限制：
+`/live` 回傳 `http://<板子IP>:81/?key=<STREAM_TOKEN>`，用手機瀏覽器開啟即可（預設 `auto`：連續約 2 秒低於每秒 10 張就縮小一級；連續約 6 秒高於每秒 12 張就試著放大一級，放大後變慢就退回，而且下次要等兩倍時間才再試，最多等 2 分鐘。也可用 `stream_size` 固定成 VGA／HVGA／QVGA。網路夠快時最多約每秒 30 張；2026-12-14 板子在路由器旁實測 VGA 每秒 17～21 張、HVGA 22 張、QVGA 23 張）。影片固定用壓縮等級 12，照片與警報畫質不受影響。WiFi 慢時會明顯卡頓（實測 ping 100ms 以上的網路約每秒 0.3～0.6 張）。限制：
 
 - 只接受同一子網的裝置（403），密碼錯誤回 401；同時只能一個裝置看（503）。
 - 觀看時暫停定期拍照與人物偵測，`/detect` 會回報忙碌；關掉頁面即恢復。
@@ -187,6 +188,16 @@ hermes mcp test esp32cam
 之後在 Telegram 直接跟 Hermes 說「拍一張」「開夜間模式」「給我即時影片連結」「開人物偵測」，Hermes 會呼叫對應的 MCP 工具。`/photo` 這類斜線指令不再由板子處理。
 
 **注意**：`TELEGRAM_COMMANDS 1` 時千萬不要填 Hermes 的 Token——兩邊同時收訊息，Telegram 只會把每則訊息交給其中一邊，指令會隨機遺失。建議在路由器把板子 IP 設成固定，Hermes 的網址才不會失效。
+
+## 電腦端：影片分享與 YOLO 人物通知
+
+電腦上跑兩個背景程式（只綁 `127.0.0.1`）：
+
+- `tools/tailscale_stream_proxy.py`（`127.0.0.1:8181`，給 Tailscale Serve 用）：只跟板子拿**一份**影片，再分給所有觀看者、YOLO 和錄影。板子一次只能一個觀看者，有了它大家可以同時看，看影片時人物通知也照常；沒人需要影片 5 秒後就放開板子。觀看密碼在電腦端檢查（錯誤回 401）；慢的裝置會跳到最新畫面，不會越看越延遲。
+- `tools/esp32cam_yolo_watcher.py`：每 0.5 秒用 YOLOv8n 看最新畫面，連續 2 張有人（信心度 ≥45%）就把加框照片傳到 Telegram（約 1～2 秒內），預設冷卻 30 秒。
+  - **開關**：跟 Hermes 說「關掉人物通知」「打開人物通知」「人物通知現在開著嗎」。Hermes 透過本機 MCP `http://127.0.0.1:8183/mcp`（工具 `person_alerts_set`、`person_alerts_status`）切換；設定存在 `.pio/person_alerts.json`，重開也保留。關掉時不拿影片，板子的 Wi‑Fi 會空出來。
+  - Hermes 設定：`mcp_servers.person_alerts.url: http://127.0.0.1:8183/mcp`。
+- 兩者都要電腦開著才有作用。影片順不順主要看板子的 Wi‑Fi（實測 -77 dBm 時每秒約 1～12 張，起伏很大）。
 
 ## 保存、偵測與拍攝行為
 
