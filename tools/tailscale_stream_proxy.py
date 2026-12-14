@@ -185,7 +185,7 @@ class StreamHub:
             # Portrait video must not be forced into a 16:9 landscape box.
             page = page.replace(
                 b"width:100%;aspect-ratio:16/9;object-fit:cover",
-                b"max-width:100%;max-height:82vh;width:auto;height:auto;margin:0 auto;object-fit:contain",
+                b"width:100%;max-width:540px;max-height:82vh;height:auto;margin:0 auto;object-fit:contain",
             )
         self.page = page
         return True
