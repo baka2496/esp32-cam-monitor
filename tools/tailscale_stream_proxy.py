@@ -23,12 +23,18 @@ from __future__ import annotations
 
 import argparse
 import hmac
+import io
 from pathlib import Path
 import re
 import socket
 import threading
 import time
 from urllib.parse import parse_qs, urlsplit
+
+try:
+    from PIL import Image
+except ImportError:  # pragma: no cover - optional on minimal CI runners
+    Image = None
 
 BOUNDARY = b"frame"
 MAX_FRAME_BYTES = 512 * 1024
@@ -37,7 +43,7 @@ FALLBACK_PAGE = (
     "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
     "<meta name=\"referrer\" content=\"no-referrer\"><title>即時影片</title>"
     "<style>body{margin:0;background:#111;color:#eee;font-family:system-ui,sans-serif}"
-    "img{display:block;width:100%;max-width:960px;margin:0 auto}</style></head><body>"
+    "img{display:block;max-width:100%;max-height:85vh;width:auto;height:auto;margin:0 auto;object-fit:contain}</style></head><body>"
     "<img id=\"v\" alt=\"即時影片畫面\"><script>var v=document.getElementById('v');"
     "function go(){v.src='/stream'+location.search+(location.search?'&':'?')+'t='+Date.now();}"
     "v.onerror=function(){setTimeout(go,2000)};go();</script></body></html>"
@@ -75,14 +81,37 @@ def split_jpegs(buffer: bytearray) -> list[bytes]:
         del buffer[: end + 2]
 
 
+def rotate_jpeg(frame: bytes, degrees_cw: int) -> bytes:
+    """Rotate a JPEG clockwise by 0/90/180/270 degrees; pass through unchanged on 0 or error."""
+    angle = degrees_cw % 360
+    if angle == 0 or Image is None:
+        return frame
+    transpose_map = {
+        90: Image.Transpose.ROTATE_270,
+        180: Image.Transpose.ROTATE_180,
+        270: Image.Transpose.ROTATE_90,
+    }
+    op = transpose_map.get(angle)
+    if op is None:
+        return frame
+    try:
+        with Image.open(io.BytesIO(frame)) as img:
+            out = io.BytesIO()
+            img.transpose(op).save(out, format="JPEG", quality=82)
+            return out.getvalue()
+    except Exception:
+        return frame
+
+
 class StreamHub:
     """One upstream board connection shared by any number of local subscribers."""
 
-    def __init__(self, connect, key: str, idle_close_sec: float = 5.0, retry_sec: float = 1.0) -> None:
+    def __init__(self, connect, key: str, idle_close_sec: float = 5.0, retry_sec: float = 1.0, rotate_cw: int = 0) -> None:
         self._connect = connect  # () -> connected socket to the board's stream port
         self._key = key
         self._idle_close_sec = idle_close_sec
         self._retry_sec = retry_sec
+        self._rotate_cw = rotate_cw % 360
         self._cond = threading.Condition()
         self._frame: bytes | None = None
         self._seq = 0
@@ -150,8 +179,15 @@ class StreamHub:
         head, _, body = data.partition(b"\r\n\r\n")
         if not head.startswith(b"HTTP/1.1 200") or b"<html" not in body.lower():
             return False
-        self.page = body.replace("同時只能一個裝置觀看；觀看時暫停人物偵測與定期拍照，關掉這個頁面就會恢復。".encode(),
-                                 "可多個裝置同時觀看；人物偵測與錄影照常進行。".encode())
+        page = body.replace("同時只能一個裝置觀看；觀看時暫停人物偵測與定期拍照，關掉這個頁面就會恢復。".encode(),
+                            "可多個裝置同時觀看；關掉分頁 15 秒後監視器自動休眠降溫。".encode())
+        if self._rotate_cw in (90, 270):
+            # Portrait video must not be forced into a 16:9 landscape box.
+            page = page.replace(
+                b"width:100%;aspect-ratio:16/9;object-fit:cover",
+                b"max-width:100%;max-height:82vh;width:auto;height:auto;margin:0 auto;object-fit:contain",
+            )
+        self.page = page
         return True
 
     def _idle_expired(self, since: float | None) -> bool:
@@ -222,8 +258,9 @@ class StreamHub:
                 header_done = True
             frames = split_jpegs(buffer)
             if frames:
+                latest = rotate_jpeg(frames[-1], self._rotate_cw)
                 with self._cond:
-                    self._frame = frames[-1]
+                    self._frame = latest
                     self._seq += 1
                     self._cond.notify_all()
 
@@ -349,12 +386,14 @@ def main() -> None:
     parser.add_argument("--fallback-ip", default="192.168.50.88")
     parser.add_argument("--target-port", type=int, default=81)
     parser.add_argument("--config", type=Path, default=repo_root / "src" / "config.h")
+    parser.add_argument("--rotate", type=int, choices=(0, 90, 180, 270), default=270,
+                        help="Clockwise rotation in degrees (270 = 90 CCW upright for mounted camera)")
     args = parser.parse_args()
     if args.listen_host not in ("127.0.0.1", "localhost", "::1"):
         raise SystemExit("Refusing to listen on a non-loopback address.")
 
     key = load_stream_key(args.config)
-    hub = StreamHub(make_connector(args.target_host, args.fallback_ip, args.target_port), key)
+    hub = StreamHub(make_connector(args.target_host, args.fallback_ip, args.target_port), key, rotate_cw=args.rotate)
     hub.fetch_page()
 
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -362,7 +401,8 @@ def main() -> None:
     server.bind((args.listen_host, args.listen_port))
     server.listen(16)
     log(f"ESP32-CAM stream hub on {args.listen_host}:{args.listen_port} -> "
-        f"{args.target_host} (fallback {args.fallback_ip}):{args.target_port}; page cached={hub.page is not None}")
+        f"{args.target_host} (fallback {args.fallback_ip}):{args.target_port}; "
+        f"rotate={args.rotate}deg page cached={hub.page is not None}")
     try:
         serve(server, hub, key)
     except KeyboardInterrupt:

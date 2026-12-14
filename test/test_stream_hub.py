@@ -215,6 +215,16 @@ class TestStreamHub(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 hubmod.main()
 
+    def test_rotate_270_turns_landscape_to_portrait(self) -> None:
+        if hubmod.Image is None:
+            self.skipTest("Pillow not installed")
+        import io
+        buf = io.BytesIO()
+        hubmod.Image.new("RGB", (40, 20), (10, 200, 30)).save(buf, format="JPEG")
+        rotated = hubmod.rotate_jpeg(buf.getvalue(), 270)
+        with hubmod.Image.open(io.BytesIO(rotated)) as out:
+            self.assertEqual(out.size, (20, 40))
+
 
 if __name__ == "__main__":
     import unittest.mock  # noqa: F401
