@@ -58,6 +58,11 @@ bool cameraSetSettings(const CameraSettings& settings);
 // Copy one live JPEG frame (VGA, CIF without PSRAM) into a caller-owned growable buffer.
 // Safe to call from the stream task: every camera entry point shares one recursive lock.
 bool cameraStreamFrame(uint8_t*& buffer, size_t& capacity, size_t& length);
+// True when the buffer starts with a JPEG start marker and ends with an end marker
+// (allowing a little zero padding). Truncated or garbled frames fail this check.
+bool cameraJpegLooksComplete(const uint8_t* data, size_t length);
+// Live frames dropped because they failed cameraJpegLooksComplete, since boot.
+unsigned long cameraStreamBadFrames();
 
 // Capture JPEG at the requested frame size (camera must be in JPEG mode).
 camera_fb_t* capturePhoto(framesize_t frameSize);

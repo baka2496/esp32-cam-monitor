@@ -447,6 +447,21 @@ void cameraSetStreamFrameSize(framesize_t size) {
     g_streamFrameSize = size;  // the next live frame switches the sensor
 }
 
+static unsigned long g_streamBadFrames = 0;
+static constexpr int kStreamFrameAttempts = 2;
+
+bool cameraJpegLooksComplete(const uint8_t* data, size_t length) {
+    if (!data || length < 4 || data[0] != 0xFF || data[1] != 0xD8) return false;
+    size_t end = length;
+    for (int padding = 0; padding < 64 && end > 2 && data[end - 1] == 0x00; ++padding) --end;
+    return data[end - 2] == 0xFF && data[end - 1] == 0xD9;
+}
+
+unsigned long cameraStreamBadFrames() {
+    CameraLock lock;
+    return g_streamBadFrames;
+}
+
 bool cameraStreamFrame(uint8_t*& buffer, size_t& capacity, size_t& length) {
     CameraLock lock;
     const framesize_t size = psramFound() ? g_streamFrameSize : FRAMESIZE_CIF;
@@ -466,7 +481,17 @@ bool cameraStreamFrame(uint8_t*& buffer, size_t& capacity, size_t& length) {
         // Drop one buffered frame encoded with the previous resolution/quality.
         if (camera_fb_t* stale = esp_camera_fb_get()) esp_camera_fb_return(stale);
     }
-    camera_fb_t* fb = esp_camera_fb_get();
+    camera_fb_t* fb = nullptr;
+    // A truncated or garbled frame (e.g. a DMA hiccup) is dropped and grabbed once more,
+    // so viewers never get a broken picture.
+    for (int attempt = 0; attempt < kStreamFrameAttempts; ++attempt) {
+        fb = esp_camera_fb_get();
+        if (!fb) return false;
+        if (fb->format != PIXFORMAT_JPEG || cameraJpegLooksComplete(fb->buf, fb->len)) break;
+        ++g_streamBadFrames;
+        esp_camera_fb_return(fb);
+        fb = nullptr;
+    }
     if (!fb) return false;
     bool ok = fb->format == PIXFORMAT_JPEG && fb->len > 0;
     if (ok && fb->len > capacity) {

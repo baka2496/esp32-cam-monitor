@@ -39,8 +39,11 @@ static camera_config_t config;
 static int initCount=0, resizeCount=0, getCount=0, returnCount=0;
 static int failedGetCount=0;
 static bool failRegister=false, failCapture=false, badFormat=false, failResize=false;
+static int corruptFrames=0;  // next N JPEG frames come back truncated (no end marker)
 static std::map<std::string,int> registers;
 static uint8_t pixels[96*96];
+static uint8_t jpegBytes[1541];
+static uint8_t brokenJpeg[1541];
 static camera_fb_t frame;
 sensor_t* esp_camera_sensor_get() { return &sensor; }
 esp_err_t esp_camera_init(const camera_config_t* c) {
@@ -61,7 +64,9 @@ camera_fb_t* esp_camera_fb_get() {
         else if(sensor.status.framesize==FRAMESIZE_QVGA) { width=320; height=240; }
         else { width=800; height=600; }
     }
-    frame={pixels,gray?sizeof(pixels):size_t(1541),width,height,
+    const bool broken=!gray && corruptFrames>0;
+    if(broken) --corruptFrames;
+    frame={gray?pixels:(broken?brokenJpeg:jpegBytes),gray?sizeof(pixels):size_t(1541),width,height,
            badFormat?PIXFORMAT_GRAYSCALE:config.pixel_format};
     return &frame;
 }
@@ -76,6 +81,9 @@ static void setupSensor() {
     REGISTER(wpc); REGISTER(raw_gma); REGISTER(lenc); REGISTER(aec_value);
     sensor.set_gainceiling=[](sensor_t*,gainceiling_t value) { registers["gainceiling"]=value; return failRegister?-1:0; };
     for(size_t i=0;i<sizeof(pixels);++i) pixels[i]=uint8_t(i);
+    for(size_t i=0;i<sizeof(jpegBytes);++i) jpegBytes[i]=uint8_t(i*7);
+    jpegBytes[0]=0xFF; jpegBytes[1]=0xD8; jpegBytes[sizeof(jpegBytes)-2]=0xFF; jpegBytes[sizeof(jpegBytes)-1]=0xD9;
+    memcpy(brokenJpeg,jpegBytes,sizeof(brokenJpeg)); brokenJpeg[sizeof(brokenJpeg)-1]=0x12;
 }
 
 static void testCamera() {
@@ -249,7 +257,7 @@ static void testSharedControl() {
     assert(snapshot()["health"]["telegram"]["success"]==false);
     telegramWriteLimit=73;
     assert(deviceSendPhoto(FRAMESIZE_UXGA,"host photo",error));
-    assert(telegramRequests.back().find(std::string(reinterpret_cast<char*>(pixels),1541))!=std::string::npos);
+    assert(telegramRequests.back().find(std::string(reinterpret_cast<char*>(jpegBytes),1541))!=std::string::npos);
     assert(snapshot()["health"]["telegram"]["success"]==true);
     assert(snapshot()["health"]["telegram"]["error"].isNull());
     assert(!snapshot()["health"]["telegram"]["last_error"].isNull());
@@ -396,7 +404,7 @@ static void testMcp() {
     assert(image["result"]["structuredContent"]["device_id"]==deviceId());
     assert(image["result"]["structuredContent"]["device_name"]==deviceDisplayName());
     const std::string encoded=image["result"]["content"][0]["data"];
-    assert(encoded.size()==((1541+2)/3)*4 && encoded.substr(0,8)=="AAECAwQF" && encoded.back()=='=');
+    assert(encoded.size()==((1541+2)/3)*4 && encoded.substr(0,8)=="/9gOFRwj" && encoded.back()=='=');
     assert(getCount-returnCount==before);
     delay(3000); failCapture=true;
     assert(payload(mcpExchange(call("camera_capture")))["result"]["isError"]==true); failCapture=false;
@@ -546,13 +554,37 @@ static void testNightCamera() {
     const int gets=getCount, returns=returnCount;
     assert(cameraStreamFrame(buffer,capacity,length));
     assert(config.pixel_format==PIXFORMAT_JPEG && sensor.status.framesize==kStreamFrameSize);
-    assert(length==1541 && capacity==1541 && !memcmp(buffer,pixels,length));
+    assert(length==1541 && capacity==1541 && !memcmp(buffer,jpegBytes,length));
     assert(registers["quality"]==kStreamJpegQuality && kStreamJpegQuality>cameraSettings().jpegQuality);
     uint8_t* firstBuffer=buffer;
     assert(cameraStreamFrame(buffer,capacity,length) && buffer==firstBuffer && capacity==1541);
     assert(hostCameraMutex.takes>takesBefore && hostCameraMutex.depth==0); // Locked and released.
     failCapture=true; assert(!cameraStreamFrame(buffer,capacity,length)); failCapture=false;
     badFormat=true; assert(!cameraStreamFrame(buffer,capacity,length)); badFormat=false;
+    // A broken frame is dropped and grabbed again; two in a row fail this frame.
+    {
+        const unsigned long badBefore=cameraStreamBadFrames();
+        const int g0=getCount, r0=returnCount;
+        corruptFrames=1; length=0;
+        assert(cameraStreamFrame(buffer,capacity,length) && !memcmp(buffer,jpegBytes,length));
+        assert(getCount-g0==2 && returnCount-r0==2 && cameraStreamBadFrames()==badBefore+1);
+        corruptFrames=2;
+        assert(!cameraStreamFrame(buffer,capacity,length) && cameraStreamBadFrames()==badBefore+3);
+        assert(corruptFrames==0 && getCount-returnCount==g0-r0); // every grabbed frame returned
+        assert(cameraStreamFrame(buffer,capacity,length));       // next good frame is fine
+    }
+    // JPEG completeness check itself.
+    {
+        const uint8_t ok[]={0xFF,0xD8,1,2,3,0xFF,0xD9};
+        const uint8_t padded[]={0xFF,0xD8,1,2,0xFF,0xD9,0,0,0,0};
+        const uint8_t noEnd[]={0xFF,0xD8,1,2,3,4,5};
+        const uint8_t noStart[]={0x00,0xD8,1,2,3,0xFF,0xD9};
+        const uint8_t allZero[]={0,0,0,0,0,0,0,0};
+        assert(cameraJpegLooksComplete(ok,sizeof(ok)) && cameraJpegLooksComplete(padded,sizeof(padded)));
+        assert(!cameraJpegLooksComplete(noEnd,sizeof(noEnd)) && !cameraJpegLooksComplete(noStart,sizeof(noStart)));
+        assert(!cameraJpegLooksComplete(allZero,sizeof(allZero)) && !cameraJpegLooksComplete(ok,3));
+        assert(!cameraJpegLooksComplete(nullptr,10));
+    }
     const int getsBeforePhoto=getCount;
     auto fb=capturePhoto(FRAMESIZE_UXGA); assert(fb); esp_camera_fb_return(fb);
     // Photo restores the saved quality and discards buffered stream-quality frames.
