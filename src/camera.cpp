@@ -30,6 +30,7 @@ void cameraLightsOff() {
 }
 
 static bool g_cameraReady = false;
+static unsigned long g_lastCameraUseMs = 0;
 static pixformat_t g_currentFormat = PIXFORMAT_JPEG;
 static int g_initFailStreak = 0;
 static CameraSettings g_settings;
@@ -126,7 +127,9 @@ static bool cameraInitWithFormat(pixformat_t format, framesize_t frameSize) {
     config.pin_sccb_scl = SIOC_GPIO_NUM;
     config.pin_pwdn = PWDN_GPIO_NUM;
     config.pin_reset = RESET_GPIO_NUM;
-    config.xclk_freq_hz = 20000000;
+    // 16 MHz avoids 20 MHz harmonics landing directly on 2.4GHz Wi-Fi channels 1/6/11
+    // (2420/2440/2460 MHz) via long extension ribbons, while cutting sensor heat ~20%.
+    config.xclk_freq_hz = 16000000;
     config.pixel_format = format;
     // Allocate for the largest allowed JPEG, including later MCP resolution changes.
     config.frame_size = format == PIXFORMAT_JPEG && psramFound() ? FRAMESIZE_UXGA : frameSize;
@@ -167,6 +170,7 @@ static bool cameraInitWithFormat(pixformat_t format, framesize_t frameSize) {
         return false;
     }
     g_cameraReady = true;
+    g_lastCameraUseMs = millis();
     g_currentFormat = format;
     Serial.printf("Camera ready: format=%d framesize=%d\n", (int)format, (int)frameSize);
     sensor_t* sensor = esp_camera_sensor_get();
@@ -183,6 +187,30 @@ bool cameraInit() {
     // Default path: JPEG for Telegram / monitor photos.
     framesize_t size = psramFound() ? FRAMESIZE_SVGA : FRAMESIZE_CIF;
     return cameraInitWithFormat(PIXFORMAT_JPEG, size);
+}
+
+void cameraSleep() {
+    CameraLock lock;
+    if (!g_cameraReady) return;
+    esp_camera_deinit();
+    g_cameraReady = false;
+    g_activeQuality = -1;
+    pinMode(PWDN_GPIO_NUM, OUTPUT);
+    digitalWrite(PWDN_GPIO_NUM, HIGH);
+    Serial.println("Camera powered down (idle cooling & quiet RF)");
+}
+
+bool cameraCheckIdle(unsigned long idleMs) {
+    CameraLock lock;
+    if (!g_cameraReady) return false;
+    if (millis() - g_lastCameraUseMs < idleMs) return false;
+    cameraSleep();
+    return true;
+}
+
+bool cameraIsAwake() {
+    CameraLock lock;
+    return g_cameraReady;
 }
 
 struct JpegLightSample {
@@ -331,6 +359,7 @@ camera_fb_t* capturePhoto(framesize_t frameSize) {
     }
 
     Serial.printf("Photo captured: %u bytes (%dx%d)\n", fb->len, fb->width, fb->height);
+    g_lastCameraUseMs = millis();
     g_settingsChanged = false;
     return fb;
 }
@@ -506,6 +535,7 @@ bool cameraStreamFrame(uint8_t*& buffer, size_t& capacity, size_t& length) {
     if (ok) {
         memcpy(buffer, fb->buf, fb->len);
         length = fb->len;
+        g_lastCameraUseMs = millis();
     }
     esp_camera_fb_return(fb);
     return ok;

@@ -30,6 +30,11 @@ void cameraLightsOff();
 
 // Default: JPEG mode for Telegram photos.
 bool cameraInit();
+// Power down the OV2640 sensor & stop XCLK to cut heat and 2.4GHz RF interference while idle.
+void cameraSleep();
+// Power down if idle for at least idleMs; returns true when transitioned to sleep.
+bool cameraCheckIdle(unsigned long idleMs = 10000);
+bool cameraIsAwake();
 
 constexpr int kMaxManualExposure = 1200;  // OV2640 AEC lines; one full frame at UXGA.
 // Live view: VGA (640x480) + quality 12 for smooth high-FPS streaming while staying clear on phones.

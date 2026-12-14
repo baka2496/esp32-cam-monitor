@@ -58,6 +58,7 @@ esp_err_t pageHandler(httpd_req_t* req) {
 esp_err_t streamHandler(httpd_req_t* req) {
     if (!checkRequest(req)) return ESP_OK;
     if (!streamTryAcquire()) return reject(req, "503 Service Unavailable", "已有其他裝置正在觀看");
+    streamPrepareWiFi();
     Serial.println("Live stream viewer connected");
     const int sock = httpd_req_to_sockfd(req);
     int noDelay = 1;
@@ -134,6 +135,7 @@ esp_err_t streamHandler(httpd_req_t* req) {
     free(packet);
     free(buffer);
     streamRelease();
+    streamIdleWiFi();
     Serial.println("Live stream viewer disconnected");
     return ESP_OK;
 }

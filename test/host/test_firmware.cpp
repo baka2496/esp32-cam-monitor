@@ -869,6 +869,27 @@ static void testStreamAdapter() {
     std::cout<<"stream adapter: shrinks on sustained slowness, grows back, ignores one late frame, no flapping\n";
 }
 
+static void testCoolingAndRF() {
+    // Active streaming disables modem sleep; idle re-enables modem sleep to keep ESP32 cool.
+    streamPrepareWiFi(); assert(!WiFi.sleepEnabled);
+    streamIdleWiFi(); assert(WiFi.sleepEnabled);
+    // Camera uses 16 MHz XCLK (avoids 20 MHz 2.4GHz channel 1/6/11 harmonics) and powers down after idle.
+    setupSensor(); g_cameraReady=false; assert(cameraInit());
+    assert(config.xclk_freq_hz==16000000);
+    assert(cameraIsAwake());
+    assert(!cameraCheckIdle(10000));
+    delay(10000);
+    assert(cameraCheckIdle(10000));
+    assert(!cameraIsAwake());
+    assert(pinLevels[PWDN_GPIO_NUM]==HIGH);
+    // Next live frame transparently wakes the sensor back up.
+    uint8_t* buf=nullptr; size_t cap=0, len=0;
+    assert(cameraStreamFrame(buf,cap,len));
+    assert(cameraIsAwake());
+    free(buf);
+    std::cout<<"cooling & RF: 16MHz XCLK, idle sensor power-down, transparent wake and WiFi idle sleep passed\n";
+}
+
 int main(int argc,char** argv) {
     testLightsOff();
     setupSensor();
@@ -890,7 +911,7 @@ int main(int argc,char** argv) {
         return 0;
     }
     testIdentity(); testCamera(); testSharedControl(); testMcp(); testTelegram();
-    testNightCamera(); testStreamLogic(); testNightControl(); testNightInterfaces(); testHermesMode(); testStreamSize(); testStreamAdapter();
+    testNightCamera(); testStreamLogic(); testNightControl(); testNightInterfaces(); testHermesMode(); testStreamSize(); testStreamAdapter(); testCoolingAndRF();
     if(const char* path=getenv("DUMP_TELEGRAM")) {
         // Lets a reviewer render the real replies at phone width.
         if(FILE* out=fopen(path,"wb")) {
