@@ -213,7 +213,7 @@ class StreamHub:
                 b"if(z>1){st.scrollLeft=(st.scrollWidth-st.clientWidth)/2;st.scrollTop=(st.scrollHeight-st.clientHeight)/3;}}"
                 b"zb.onclick=function(){zi=(zi+1)%zs.length;localStorage.setItem('esp32cam_zoom',String(zs[zi]));az();};"
                 b"var tg=window.Telegram&&window.Telegram.WebApp;"
-                b"if(tg){try{tg.ready();tg.expand();if(tg.requestFullscreen)tg.requestFullscreen();}catch(e){}}"
+                b"if(tg){try{tg.ready();tg.expand();}catch(e){}}"
                 b"document.getElementById('o').onclick=function(){if(tg&&tg.openLink)tg.openLink(location.href);else window.open(location.href,'_blank');};"
                 b"az();r.onclick=go;"
             ),
