@@ -192,8 +192,12 @@ class StreamHub:
                 b"width:100%;max-width:720px;height:auto;margin:0 auto;object-fit:contain",
             )
         page = page.replace(
+            b"</head>",
+            b'<script src="https://telegram.org/js/telegram-web-app.js"></script></head>',
+        )
+        page = page.replace(
             '<button id="r" type="button">🔄 重新連線</button>'.encode(),
-            '<div class="btns"><button id="z" type="button">🔍 1x</button><button id="r" type="button">🔄 重連</button></div>'.encode(),
+            '<div class="btns"><button id="z" type="button">🔍 1x</button><button id="o" type="button">↗ 大視窗</button><button id="r" type="button">🔄 重連</button></div>'.encode(),
         )
         page = page.replace(
             '<img id="v" alt="即時影片畫面">'.encode(),
@@ -208,6 +212,9 @@ class StreamHub:
                 b"v.style.width=(z*100)+'%';v.style.maxWidth=z>1?'none':'720px';"
                 b"if(z>1){st.scrollLeft=(st.scrollWidth-st.clientWidth)/2;st.scrollTop=(st.scrollHeight-st.clientHeight)/3;}}"
                 b"zb.onclick=function(){zi=(zi+1)%zs.length;localStorage.setItem('esp32cam_zoom',String(zs[zi]));az();};"
+                b"var tg=window.Telegram&&window.Telegram.WebApp;"
+                b"if(tg){try{tg.ready();tg.expand();}catch(e){}}"
+                b"document.getElementById('o').onclick=function(){if(tg&&tg.openLink)tg.openLink(location.href);else window.open(location.href,'_blank');};"
                 b"az();r.onclick=go;"
             ),
         )
