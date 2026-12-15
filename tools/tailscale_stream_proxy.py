@@ -181,12 +181,36 @@ class StreamHub:
             return False
         page = body.replace("同時只能一個裝置觀看；觀看時暫停人物偵測與定期拍照，關掉這個頁面就會恢復。".encode(),
                             "可多個裝置同時觀看；關掉分頁 15 秒後監視器自動休眠降溫。".encode())
+        page = page.replace(
+            b"main{max-width:960px;margin:0 auto;padding:12px 16px}",
+            b"main{max-width:100%;margin:0 auto;padding:6px 8px}.btns{display:flex;gap:6px}.stage{overflow:auto;max-height:88vh;background:#000;border-radius:6px;-webkit-overflow-scrolling:touch}",
+        )
         if self._rotate_cw in (90, 270):
-            # Portrait video must not be forced into a 16:9 landscape box.
+            # Portrait video: fill phone/desktop comfortably without 16:9 cropping.
             page = page.replace(
                 b"width:100%;aspect-ratio:16/9;object-fit:cover",
-                b"width:100%;max-width:540px;max-height:82vh;height:auto;margin:0 auto;object-fit:contain",
+                b"width:100%;max-width:720px;height:auto;margin:0 auto;object-fit:contain",
             )
+        page = page.replace(
+            '<button id="r" type="button">🔄 重新連線</button>'.encode(),
+            '<div class="btns"><button id="z" type="button">🔍 1x</button><button id="r" type="button">🔄 重連</button></div>'.encode(),
+        )
+        page = page.replace(
+            '<img id="v" alt="即時影片畫面">'.encode(),
+            '<div class="stage" id="st"><img id="v" alt="即時影片畫面"></div>'.encode(),
+        )
+        page = page.replace(
+            b"r.onclick=go;",
+            (
+                b"var zs=[1,1.5,2,3],zb=document.getElementById('z'),st=document.getElementById('st');"
+                b"var zi=Math.max(0,zs.indexOf(parseFloat(localStorage.getItem('esp32cam_zoom')||'1')));"
+                b"function az(){var z=zs[zi];zb.textContent='\xf0\x9f\x94\x8d '+z+'x';"
+                b"v.style.width=(z*100)+'%';v.style.maxWidth=z>1?'none':'720px';"
+                b"if(z>1){st.scrollLeft=(st.scrollWidth-st.clientWidth)/2;st.scrollTop=(st.scrollHeight-st.clientHeight)/3;}}"
+                b"zb.onclick=function(){zi=(zi+1)%zs.length;localStorage.setItem('esp32cam_zoom',String(zs[zi]));az();};"
+                b"az();r.onclick=go;"
+            ),
+        )
         self.page = page
         return True
 
