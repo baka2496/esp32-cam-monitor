@@ -1,10 +1,35 @@
-# ESP32-CAM 遠端監控
+# ESP32-CAM 隱蔽遠端監控（Telegram Bot ＋ 區網 MCP ＋ 人物偵測 ＋ 即時串流）
 
-透過 **Telegram Bot** 或同區網 **MCP Agent** 拍照、調畫質、定期監控與偵測人物，並可用手機在同一個 WiFi 看**即時影片**。曝光、增益、白平衡會隨光線自動調整；人物偵測在板端執行，不需要雲端 AI API。
+![ESP32-CAM](https://img.shields.io/badge/Hardware-ESP32--CAM_(OV2640)-E7352C?logo=espressif&logoColor=white)
+![PlatformIO](https://img.shields.io/badge/PlatformIO-C%2B%2B-FF7F00?logo=platformio&logoColor=white)
+![MCP](https://img.shields.io/badge/MCP-9_Tools_(Streamable_HTTP)-10B981)
+![Telegram](https://img.shields.io/badge/Telegram-Bot_%2B_Mini_App-26A5E4?logo=telegram&logoColor=white)
 
-**隱蔽用途**：開機第一步就把板上閃光燈（GPIO4）與紅色指示燈（GPIO33）強制關閉，之後任何功能都不會點亮。暗處可用 `/night` 夜間模式（增益上限 128 倍）。
+> **燒錄後只需供電與 Wi-Fi，免電腦中繼即可用 Telegram Bot 或同區網 AI 助理（MCP／Hermes Agent）拍照、夜間增亮、板端人物偵測與手機即時看畫面；開機第一步即強制熄滅所有板上燈號。**
 
-兩個入口共用操作與設定，修改後自動保存，重開機仍保留。
+![ESP32-CAM 隱蔽遠端監控系統架構](docs/overview.png)
+
+## 核心亮點一目了然
+
+| 特色 | 說明 |
+| --- | --- |
+| **隱蔽無燈設計** | 開機第一步就把板上閃光燈（`GPIO4`）與紅色指示燈（`GPIO33`）強制關閉，之後任何操作都不會亮燈（CI Host Check 自動把關防回歸）。 |
+| **雙入口共用設定** | 同時支援 **Telegram Bot** 與同區網 **MCP Server（9 個工具）**，兩邊調過的畫質、監控間隔與偵測門檻會自動存進 NVS，重開機仍保留。 |
+| **板端離線人物偵測** | 內建 TinyML TFLite 人物偵測（96×96 灰階），不需要雲端 AI API 也能偵測人物並推播 VGA 警報照。 |
+| **夜間模式與自適應串流** | 支援 `/night`（增益上限 128x）與 `/live` 密碼保護區網即時串流（可自動依網速在 VGA／HVGA／QVGA 間升降級）。 |
+| **電腦端進階選配** | 附 `tailscale_stream_proxy.py`（讓多人同時看串流＋Telegram Mini App 1x–3x 縮放）與 `esp32cam_yolo_watcher.py`（YOLOv8n 每 0.5 秒辨識並傳加框人物警報）。 |
+
+```mermaid
+flowchart LR
+    CAM["ESP32-CAM (OV2640)
+強制關燈 · NVS設定 · TFLite人物偵測"]
+    CAM <-->|"斜線指令 / 拍照警報"| TG["Telegram Bot
+(或與 Hermes 共用 Bot)"]
+    CAM <-->|"同區網 Streamable HTTP
+9 個 MCP 工具"| AI["AI 助理 / Hermes Agent"]
+    CAM -->|"區網密碼串流 :81"| PROXY["選配：電腦端代理
+Tailscale 分流 + Mini App 縮放 + YOLOv8n"]
+```
 
 ## 快速開始
 
