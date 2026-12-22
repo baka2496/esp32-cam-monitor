@@ -1,10 +1,9 @@
-"""Local stream hub for the ESP32-CAM live view (Tailscale Serve + YOLO watcher + recorder).
+"""Local stream hub for the ESP32-CAM live view (Tailscale Serve).
 
 The board serves ONE viewer at a time over a weak Wi-Fi link. This hub keeps a single
 upstream MJPEG connection to the board and fans every frame out to all local clients:
-human viewers (browser through Tailscale Serve), the YOLO person watcher and the loop
-recorder. Nobody preempts anybody, person alerts keep working while you watch, and only
-one copy of the video crosses the Wi-Fi.
+human viewers (browser through Tailscale Serve). Nobody preempts anybody, and only one
+copy of the video crosses the Wi-Fi.
 
 - Binds ONLY to 127.0.0.1 (never public interfaces).
 - Checks the stream key from src/config.h locally (401 otherwise); the board never sees

@@ -1,5 +1,5 @@
 # ESP-32-CAM_remote_monitor todo
-最後更新：2026-12-05
+最後更新：2026-12-23
 
 ## 現況（交接）
 - ESP32-CAM（AI-Thinker／OV2640 + PSRAM）韌體：Telegram Bot + 區網 MCP（9 工具；第 9 個 `live_view_link`）+ 板端 TFLite Micro `person_detection`（96×96 灰階 int8）。無雲端 API。指令、工具與設定參數見 README。
@@ -41,6 +41,7 @@ Telegram / POST /mcp → 認證與驗證 → device_control → 相機／偵測�
 - 2026-12-05 Hermes 共用 Bot：`TELEGRAM_COMMANDS 0` = 只發送不收訊息（不呼叫 getUpdates），指令改由 Hermes 透過 MCP；host check `Hermes mode` 防回歸（拿掉保護即失敗）。
 - 2026-12-08 實機（COM4，`esp32cam-6809472d6c60`，192.168.1.116）：開機通知、Hermes 拍照／即時影片連結／夜間模式皆通過。影片改用獨立壓縮等級 15，並修好 WiFi 連線後再關省電（`esp_wifi_set_ps(WIFI_PS_NONE)`）、串流合併單一 chunk + `TCP_NODELAY`、切進串流丟棄舊畫質幀。實機拆解耗時確認板子取像僅 65ms，瓶頸在網路傳送（當時電腦→路由器 ping 885～1005ms，吞吐由 5.7KB/s 升至 9.6KB/s），且夜間 128x 增益畫面出現紅綠水平條紋讓單張膨脹至 46KB（正常乾淨畫面約 8～12KB）。
 - 2026-12-13 電腦端影片分享（一份板子影片分給觀看者／YOLO／錄影）＋ YOLO 人物通知開關（Hermes MCP `127.0.0.1:8183`）。實測板子 Wi‑Fi -77 dBm、每秒 1～12 張，瓶頸在 Wi‑Fi。
+- 2026-12-14 PR #16 已移除沒在用的 YOLO 人物通知與錄影工具；2026-12-23 README、架構圖與 GitHub 簡介同步拿掉，`test/test_readme.py` 會擋下 README 提到不存在的檔案。
 - [ ] 實機燒錄夜間版：確認全程無燈、`/night` 暗處畫質、`/live` 手機觀看、延長排線穩定度。
 - [ ] 燒錄後用 `hermes mcp add esp32cam --url http://<IP>/mcp --auth header` 接上 Hermes，並在 Telegram 實測。
 - [ ] 從真人 Telegram 帳號逐條送入所有新指令（目前以真實 router + Bot 替身驗證）。
