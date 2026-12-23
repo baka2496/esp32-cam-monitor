@@ -164,7 +164,8 @@ static String buildStatusMessage(const SchedulerState& state) {
     msg += "亮度 " + String(doc["brightness"].as<int>()) + "；對比 " + String(doc["contrast"].as<int>());
     msg += "；飽和度 " + String(doc["saturation"].as<int>()) + "\n";
     msg += "曝光補償 " + String(doc["exposure_level"].as<int>()) + "；增益上限代碼 " + String(doc["gain_ceiling"].as<int>());
-    msg += "；JPEG 品質 " + String(doc["jpeg_quality"].as<int>()) + "\n";
+    msg += "；JPEG 品質 " + String(doc["jpeg_quality"].as<int>());
+    msg += "；照片順時針轉 " + String(doc["rotate_cw"].as<int>()) + " 度\n";
     msg += "即時影片：" + String(!(doc["stream_enabled"] | false) ? "未啟用（config.h 未設定 STREAM_TOKEN）" :
                                  (doc["stream_active"] | false) ? "有人正在觀看" : "可用，輸入 /live 取得連結") + "\n";
     msg += "\nWiFi 訊號：" + String(doc["wifi_rssi_dbm"].as<int>()) + " dBm\n";
@@ -203,6 +204,7 @@ static String buildHelpMessage() {
         "/camera <JSON>－調畫質，例如 /camera {\"exposure_level\":1,\"jpeg_quality\":8}\n"
         "可調 brightness、contrast、saturation、exposure_level（-2～2）、gain_ceiling（0～6，6＝128 倍）、"
         "jpeg_quality（8～20）、manual_exposure（0＝自動，1～1200＝固定曝光）\n"
+        "照片歪了：/camera {\"rotate_cw\":270}，順時針轉 0、90、180 或 270 度，要單獨送\n"
         "/monitor_on、/monitor_off－定期拍照開關\n"
         "/monitor_interval <秒>－監控間隔\n"
         "/ai_on、/ai_off－定期人物偵測開關\n"

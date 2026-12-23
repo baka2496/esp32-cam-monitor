@@ -57,6 +57,12 @@ struct CameraSettings {
 };
 
 CameraSettings cameraSettings();
+// Clockwise degrees (0/90/180/270) that turn the mounted camera's picture upright. Applies to
+// photos and to the person model's input; the raw live stream is rotated by the viewer side.
+int cameraRotation();
+bool cameraSetRotation(int degreesCw);
+// Give back a frame from capturePhoto(), which may be a rotated copy instead of a driver buffer.
+void cameraPhotoReturn(camera_fb_t* frame);
 // Gain and white balance stay automatic; exposure is automatic unless manualExposure > 0.
 bool cameraSetSettings(const CameraSettings& settings);
 

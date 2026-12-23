@@ -8,6 +8,9 @@
 #include <math.h>
 #include <string.h>
 
+#ifndef CAMERA_ROTATE_CW
+#define CAMERA_ROTATE_CW 0
+#endif
 #ifndef PERSON_MIN_SCORE
 #define PERSON_MIN_SCORE 0.70f
 #endif
@@ -24,6 +27,8 @@ constexpr size_t kSettingsBytes = 1024;
 constexpr int kSettingsVersion = 2;
 constexpr unsigned long kActionIntervalMs = 3000;
 constexpr unsigned long kAlertRetryMs = 30000;
+// One lucky frame out of thousands a day must not page the owner.
+constexpr int kAlertConfirmations = 2;
 const char kStreamBusy[] = "即時影片觀看中，人物偵測暫停；關閉直播畫面後再試";
 struct Settings {
     CameraSettings camera;
@@ -291,7 +296,7 @@ unsigned long remaining(unsigned long since, unsigned long duration, bool valid)
 }
 }  // namespace
 
-namespace { void loadStreamSize(); }
+namespace { void loadStreamSize(); void loadRotation(); }
 
 bool deviceControlInit(SchedulerState& state) {
     if (storageOpen) preferences.end();
@@ -313,6 +318,7 @@ bool deviceControlInit(SchedulerState& state) {
     }
     if (!openStorage()) return false;
     loadStreamSize();
+    loadRotation();
     if (!preferences.isKey("settings")) return true;
     const size_t length = preferences.getBytesLength("settings");
     char bytes[kSettingsBytes];
@@ -377,6 +383,29 @@ void loadStreamSize() {
     }
 }
 
+// Own NVS key for the same reason as stream_size. config.h only provides the first-boot value.
+void loadRotation() {
+    cameraSetRotation(CAMERA_ROTATE_CW);
+    if (!openStorage() || !preferences.isKey("rotate_cw")) return;
+    const String saved = preferences.getString("rotate_cw", "");
+    for (int degrees = 0; degrees < 360; degrees += 90) {
+        if (saved == String(degrees)) cameraSetRotation(degrees);
+    }
+}
+
+bool configureRotation(JsonObjectConst args, String& error) {
+    int degrees = 0;
+    if (args.size() != 1 || !integer(args["rotate_cw"], 0, 270, degrees) || degrees % 90 != 0) {
+        error = "rotate_cw 只能單獨設定，值為 0、90、180 或 270";
+        return false;
+    }
+    if (!openStorage() || preferences.putString("rotate_cw", String(degrees)) == 0) {
+        error = "照片方向保存失敗，已保留原設定";
+        return false;
+    }
+    return cameraSetRotation(degrees);
+}
+
 bool configureStreamSize(JsonObjectConst args, String& error) {
     framesize_t size = FRAMESIZE_VGA;
     const char* name = args["stream_size"].is<const char*>() ? args["stream_size"].as<const char*>() : nullptr;
@@ -399,6 +428,9 @@ bool deviceConfigure(const char* group, JsonObjectConst args, SchedulerState& st
     error = "";
     if (!strcmp(group, "camera") && args["stream_size"].is<JsonVariantConst>() && !args["stream_size"].isNull()) {
         return configureStreamSize(args, error);
+    }
+    if (!strcmp(group, "camera") && args["rotate_cw"].is<JsonVariantConst>() && !args["rotate_cw"].isNull()) {
+        return configureRotation(args, error);
     }
     const Settings before = current(state);
     Settings next = before;
@@ -472,6 +504,7 @@ void deviceStatus(JsonObject data, const SchedulerState& state) {
     data["exposure_level"] = value.exposureLevel;
     data["gain_ceiling"] = value.gainCeiling;
     data["jpeg_quality"] = value.jpegQuality;
+    data["rotate_cw"] = cameraRotation();
     data["monitor_enabled"] = state.monitorEnabled;
     data["ai_enabled"] = state.aiEnabled;
     data["monitor_interval_sec"] = state.monitorIntervalSec;
@@ -529,7 +562,7 @@ bool deviceSendPhoto(framesize_t resolution, const char* caption, String& error)
         return false;
     }
     const bool sent = sendPhotoTelegram(frame, caption);
-    esp_camera_fb_return(frame);
+    cameraPhotoReturn(frame);
     if (!sent) error = "Telegram 照片傳送失敗";
     return sent;
 }
@@ -582,6 +615,12 @@ void deviceRunScheduledAI() {
                   alertSuccessValid) || remaining(lastAlertFailure, kAlertRetryMs, alertFailureValid)) {
         Serial.println("Person detected; alert cooldown active");
         return;
+    }
+    for (int hits = 1; hits < kAlertConfirmations; ++hits) {
+        if (!deviceDetect(error) || !latest.personDetected) {
+            Serial.println("Person not confirmed by the next frame; no alert");
+            return;
+        }
     }
     const bool sent = deviceSendPhoto(FRAMESIZE_VGA, latest.summary.c_str(), error);
     record(alertHealth, sent, error);

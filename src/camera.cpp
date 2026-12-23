@@ -1,8 +1,10 @@
 #include "camera.h"
+#include "gray_image.h"
 #include "model_settings.h"
 #include <Arduino.h>
 #include <string.h>
 #include "esp_jpg_decode.h"
+#include "img_converters.h"
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 
@@ -35,6 +37,7 @@ static pixformat_t g_currentFormat = PIXFORMAT_JPEG;
 static int g_initFailStreak = 0;
 static CameraSettings g_settings;
 static bool g_settingsChanged = true;
+static int g_rotationCw = 0;
 static int g_activeQuality = -1;  // JPEG quality last written to the sensor
 static int g_lastJpegLevels[3] = {};
 static bool g_haveJpegLevels = false;
@@ -213,14 +216,17 @@ bool cameraIsAwake() {
     return g_cameraReady;
 }
 
-struct JpegLightSample {
-    const camera_fb_t* frame;
+struct JpegSource {
+    const camera_fb_t* frame = nullptr;
+};
+
+struct JpegLightSample : JpegSource {
     uint32_t sum[3] = {};
     uint32_t pixels = 0;
 };
 
 static size_t readJpegSample(void* arg, size_t index, uint8_t* buffer, size_t length) {
-    const camera_fb_t* frame = ((JpegLightSample*)arg)->frame;
+    const camera_fb_t* frame = static_cast<JpegSource*>(arg)->frame;
     if (index > frame->len) return 0;
     if (length > frame->len - index) length = frame->len - index;
     if (buffer) memcpy(buffer, frame->buf + index, length);
@@ -229,7 +235,7 @@ static size_t readJpegSample(void* arg, size_t index, uint8_t* buffer, size_t le
 
 static bool sumJpegSample(void* arg, uint16_t, uint16_t, uint16_t width, uint16_t height, uint8_t* data) {
     if (!data) return true;
-    JpegLightSample& sample = *(JpegLightSample*)arg;
+    JpegLightSample& sample = *static_cast<JpegLightSample*>(static_cast<JpegSource*>(arg));
     const size_t pixels = (size_t)width * height;
     for (size_t i = 0; i < pixels; ++i) {
         for (int channel = 0; channel < 3; ++channel) sample.sum[channel] += data[i * 3 + channel];
@@ -239,13 +245,132 @@ static bool sumJpegSample(void* arg, uint16_t, uint16_t, uint16_t width, uint16_
 }
 
 static bool jpegLightLevels(const camera_fb_t* frame, int levels[3]) {
-    JpegLightSample sample = {};
+    JpegLightSample sample;
     sample.frame = frame;
     // Decode tiles at 1/8 size; no full RGB image allocation in RAM/PSRAM.
-    if (esp_jpg_decode(frame->len, JPG_SCALE_8X, readJpegSample, sumJpegSample, &sample) != ESP_OK ||
+    if (esp_jpg_decode(frame->len, JPG_SCALE_8X, readJpegSample, sumJpegSample,
+                       static_cast<JpegSource*>(&sample)) != ESP_OK ||
         !sample.pixels) return false;
     for (int c = 0; c < 3; ++c) levels[c] = (sample.sum[c] * 16) / sample.pixels;
     return true;
+}
+
+int cameraRotation() {
+    CameraLock lock;
+    return g_rotationCw;
+}
+
+bool cameraSetRotation(int degreesCw) {
+    if (degreesCw != 0 && degreesCw != 90 && degreesCw != 180 && degreesCw != 270) return false;
+    CameraLock lock;
+    g_rotationCw = degreesCw;
+    return true;
+}
+
+struct JpegRotation : JpegSource {
+    uint8_t* pixels = nullptr;  // rotated image, BGR order as fmt2jpg expects for RGB888
+    int width = 0;              // source size
+    int height = 0;
+    int degreesCw = 0;
+};
+
+static bool writeRotatedTile(void* arg, uint16_t x, uint16_t y, uint16_t width, uint16_t height, uint8_t* data) {
+    if (!data) return true;
+    JpegRotation& job = *static_cast<JpegRotation*>(static_cast<JpegSource*>(arg));
+    const int outWidth = job.degreesCw == 180 ? job.width : job.height;
+    for (int row = 0; row < height; ++row) {
+        const int sy = y + row;
+        for (int column = 0; column < width; ++column, data += 3) {
+            const int sx = x + column;
+            if (sx >= job.width || sy >= job.height) continue;
+            int dx = job.width - 1 - sx, dy = job.height - 1 - sy;  // 180
+            if (job.degreesCw == 90) { dx = job.height - 1 - sy; dy = sx; }
+            else if (job.degreesCw == 270) { dx = sy; dy = job.width - 1 - sx; }
+            uint8_t* out = job.pixels + ((size_t)dy * outWidth + dx) * 3;
+            out[0] = data[2];
+            out[1] = data[1];
+            out[2] = data[0];
+        }
+    }
+    return true;
+}
+
+struct JpegOutput {
+    uint8_t* data = nullptr;
+    size_t length = 0;
+    size_t capacity = 0;
+    bool failed = false;
+};
+
+static size_t appendJpeg(void* arg, size_t, const void* data, size_t length) {
+    JpegOutput& output = *static_cast<JpegOutput*>(arg);
+    if (output.failed || !data || !length) return 0;
+    if (output.length + length > output.capacity) {
+        const size_t capacity = output.length + length + 64 * 1024;
+        uint8_t* grown = (uint8_t*)ps_realloc(output.data, capacity);
+        if (!grown) { output.failed = true; return 0; }
+        output.data = grown;
+        output.capacity = capacity;
+    }
+    memcpy(output.data + output.length, data, length);
+    output.length += length;
+    return length;
+}
+
+static constexpr int kRotatedJpegQuality = 85;  // fmt2jpg scale: 1..100, larger is better
+static camera_fb_t g_uprightFrame = {};
+
+void cameraPhotoReturn(camera_fb_t* frame) {
+    if (frame != &g_uprightFrame) {
+        if (frame) esp_camera_fb_return(frame);
+        return;
+    }
+    free(g_uprightFrame.buf);
+    g_uprightFrame.buf = nullptr;
+    g_uprightFrame.len = 0;
+}
+
+// The OV2640 cannot turn 90 degrees itself, so decode, rotate and re-encode in PSRAM. If memory
+// runs out the original is returned: a sideways alert photo is better than none.
+static camera_fb_t* uprightPhoto(camera_fb_t* frame) {
+    if (g_rotationCw == 0) return frame;
+    const unsigned long started = millis();
+    JpegRotation job;
+    job.frame = frame;
+    job.width = frame->width;
+    job.height = frame->height;
+    job.degreesCw = g_rotationCw;
+    const size_t bytes = (size_t)job.width * job.height * 3;
+    job.pixels = (uint8_t*)ps_realloc(nullptr, bytes);
+    if (!job.pixels) {
+        Serial.printf("Photo rotation skipped: no memory for %u bytes\n", (unsigned)bytes);
+        return frame;
+    }
+    const bool sideways = job.degreesCw != 180;
+    const int outWidth = sideways ? job.height : job.width;
+    const int outHeight = sideways ? job.width : job.height;
+    JpegOutput output;
+    const bool ok = esp_jpg_decode(frame->len, JPG_SCALE_NONE, readJpegSample, writeRotatedTile,
+                                   static_cast<JpegSource*>(&job)) == ESP_OK &&
+        fmt2jpg_cb(job.pixels, bytes, outWidth, outHeight, PIXFORMAT_RGB888, kRotatedJpegQuality,
+                   appendJpeg, &output) &&
+        !output.failed && cameraJpegLooksComplete(output.data, output.length);
+    free(job.pixels);
+    if (!ok) {
+        free(output.data);
+        Serial.println("Photo rotation failed; keeping the original");
+        return frame;
+    }
+    cameraPhotoReturn(&g_uprightFrame);  // drop a copy the caller never gave back
+    g_uprightFrame = *frame;
+    g_uprightFrame.buf = output.data;
+    g_uprightFrame.len = output.length;
+    g_uprightFrame.width = outWidth;
+    g_uprightFrame.height = outHeight;
+    esp_camera_fb_return(frame);
+    Serial.printf("Photo rotated %d deg: %u bytes in %lums\n", job.degreesCw,
+                  (unsigned)output.length, millis() - started);
+    return &g_uprightFrame;
 }
 
 static camera_fb_t* captureSettledJpeg() {
@@ -288,6 +413,8 @@ camera_fb_t* capturePhoto(framesize_t frameSize) {
     if (frameSize < FRAMESIZE_QVGA || frameSize > FRAMESIZE_UXGA) return nullptr;
     CameraLock lock;
     if (!psramFound() && frameSize > FRAMESIZE_CIF) frameSize = FRAMESIZE_CIF;
+    // Rotating UXGA needs 5.8 MB, more than the whole PSRAM; XGA keeps the same field of view.
+    if (g_rotationCw != 0 && frameSize == FRAMESIZE_UXGA) frameSize = FRAMESIZE_XGA;
     const bool needReinit = !g_cameraReady || g_currentFormat != PIXFORMAT_JPEG;
     if (needReinit) {
         if (!cameraInit()) {
@@ -361,7 +488,7 @@ camera_fb_t* capturePhoto(framesize_t frameSize) {
     Serial.printf("Photo captured: %u bytes (%dx%d)\n", fb->len, fb->width, fb->height);
     g_lastCameraUseMs = millis();
     g_settingsChanged = false;
-    return fb;
+    return uprightPhoto(fb);
 }
 
 bool captureGray96(uint8_t* outBuf, size_t outBufLen) {
@@ -459,6 +586,7 @@ bool captureGray96(uint8_t* outBuf, size_t outBufLen) {
     Serial.printf("Gray96 captured: %dx%d len=%u reinit=%d (stay gray until JPEG needed)\n",
                   fb->width, fb->height, fb->len, needReinit ? 1 : 0);
     esp_camera_fb_return(fb);
+    rotateSquareGray(outBuf, kNumCols, g_rotationCw);
     g_settingsChanged = false;
     // Intentionally do NOT restore JPEG here — capturePhoto()/cameraInit() switch on demand.
     return true;

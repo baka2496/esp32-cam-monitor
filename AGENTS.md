@@ -52,6 +52,7 @@ pio device monitor --port COM3 --baud 115200
 | 鍵 | 說明 |
 |----|------|
 | `PERSON_MIN_SCORE` / `PERSON_SCORE_MARGIN` | 首次預設雙門檻；兩入口可調並保存 |
+| `CAMERA_ROTATE_CW` | 首次預設照片轉正角度（0／90／180／270）；`rotate_cw` 可調並保存 |
 | `ALERT_COOLDOWN_SEC` | 首次預設警報冷卻，0=關；兩入口可調並保存 |
 | `DEFAULT_*_INTERVAL_SEC` | 預設間隔 |
 | `MIN_*` / `MAX_*` | 間隔上下限 |

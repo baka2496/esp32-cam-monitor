@@ -1,6 +1,7 @@
 #include "ai_monitor.h"
 #include "camera.h"
 #include "config.h"
+#include "gray_image.h"
 #include "model_settings.h"
 #include "person_detect_model_data.h"
 
@@ -31,6 +32,9 @@ bool g_modelReady = false;
 // Official example uses ~81–100 KB; allocate in PSRAM when available.
 constexpr int kTensorArenaSize = 100 * 1024;
 uint8_t* tensor_arena = nullptr;
+
+// 8x recovers dim rooms; beyond that it only amplifies sensor noise.
+constexpr int kMaxDimGain = 8;
 
 // Scratch buffer for grayscale capture (uint8), converted to int8 for the model.
 uint8_t gray_scratch[kMaxImageSize];
@@ -154,7 +158,9 @@ PersonDetectionResult runPersonDetection(float minimum, float margin) {
 
     int grayMean = 0, grayMin = 0, grayMax = 0;
     grayStats(gray_scratch, (size_t)kMaxImageSize, grayMean, grayMin, grayMax);
-    Serial.printf("Gray stats: mean=%d min=%d max=%d\n", grayMean, grayMin, grayMax);
+    const bool stretched = stretchGray(gray_scratch, (size_t)kMaxImageSize, kMaxDimGain);
+    Serial.printf("Gray stats: mean=%d min=%d max=%d stretched=%d\n", grayMean, grayMin, grayMax,
+                  stretched ? 1 : 0);
 
     // Quantize unsigned grayscale [0,255] → signed int8 for the model.
     if (input->data.raw == nullptr || input->bytes < (size_t)kMaxImageSize) {

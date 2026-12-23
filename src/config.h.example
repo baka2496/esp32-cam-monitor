@@ -35,6 +35,12 @@
 #define PERSON_MIN_SCORE 0.70f    // absolute confidence after dequant (~0..1)
 #endif
 
+// Clockwise degrees that turn this camera's photos upright: 0, 90, 180 or 270. Also used for the
+// person model, which misses people lying sideways. First-boot value; rotate_cw changes it later.
+#ifndef CAMERA_ROTATE_CW
+#define CAMERA_ROTATE_CW 0
+#endif
+
 // After a person alert photo is sent, suppress further alerts for this many seconds.
 // 0 = disabled. Also adjustable through Telegram and MCP.
 #ifndef ALERT_COOLDOWN_SEC
