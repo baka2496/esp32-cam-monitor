@@ -332,7 +332,8 @@ static size_t appendJpeg(void* arg, size_t, const void* data, size_t length) {
     return length;
 }
 
-static constexpr int kRotatedJpegQuality = 85;  // fmt2jpg scale: 1..100, larger is better
+// fmt2jpg scale: 1..100, larger is better. 75 is a quarter smaller than 85 on a noisy night photo.
+static constexpr int kRotatedJpegQuality = 75;
 static camera_fb_t g_uprightFrame = {};
 
 void cameraPhotoReturn(camera_fb_t* frame) {

@@ -21,10 +21,25 @@ static bool telegramPhotoResult(bool success) {
     return success;
 }
 
+// Weak Wi-Fi: a bright 58 KB photo needs more than 10 s, so give up only when nothing moves.
+static constexpr unsigned long kUploadStallMs = 10000;
+static constexpr unsigned long kUploadLimitMs = 60000;
+static constexpr unsigned long kResponseMs = 15000;
+static constexpr int kUploadAttempts = 2;
+
+// Modem sleep slows uploads on a weak link; stay awake while sending.
+struct AwakeWiFi {
+    AwakeWiFi() { streamPrepareWiFi(); }
+    ~AwakeWiFi() { if (!streamActive()) streamIdleWiFi(); }
+};
+
 static bool writeTelegram(WiFiClientSecure& client, const uint8_t* data, size_t length) {
     const unsigned long start = millis();
-    while (length && client.connected() && millis() - start < 10000) {
+    unsigned long progress = start;
+    while (length && client.connected() && millis() - progress < kUploadStallMs &&
+           millis() - start < kUploadLimitMs) {
         const size_t written = client.write(data, length < 1024 ? length : 1024);
+        if (written) progress = millis();
         data += written;
         length -= written;
         delay(1);
@@ -37,20 +52,22 @@ bool telegramCommandsEnabled() { return TELEGRAM_COMMANDS; }
 void telegramInit(WiFiClientSecure& client) {
     bot = new UniversalTelegramBot(BOT_TOKEN, client);
     bot->longPoll = 0;
+    bot->waitForResponse = 5000;  // the default 1.5 s reports delivered messages as failed on weak Wi-Fi
     Serial.println("Telegram bot initialized");
 }
 
-bool sendPhotoTelegram(camera_fb_t* fb, const char* caption) {
-    if (!fb) return telegramPhotoResult(false);
+enum class PhotoUpload { Sent, Rejected, NotDelivered };
 
+static PhotoUpload uploadPhoto(camera_fb_t* fb, const char* caption) {
     Serial.printf("Sending photo (%u bytes) to Telegram...\n", fb->len);
 
     WiFiClientSecure client;
     client.setInsecure();
+    client.setHandshakeTimeout(30);  // seconds; the default 120 would block everything else
 
     if (!client.connect("api.telegram.org", 443)) {
         Serial.println("Failed to connect to Telegram API");
-        return telegramPhotoResult(false);
+        return PhotoUpload::NotDelivered;
     }
 
     String boundary = "----ESP32CAMBoundary";
@@ -87,16 +104,17 @@ bool sendPhotoTelegram(camera_fb_t* fb, const char* caption) {
         !writeTelegram(client, fb->buf, fb->len) ||
         !writeTelegram(client, (const uint8_t*)tail.c_str(), tail.length())) {
         client.stop();
-        return telegramPhotoResult(false);
+        Serial.println("Photo upload did not finish");
+        return PhotoUpload::NotDelivered;
     }
 
     // Read response
     unsigned long timeout = millis();
     while (!client.available()) {
-        if (millis() - timeout > 10000) {
+        if (millis() - timeout > kResponseMs) {
             Serial.println("Telegram response timeout");
             client.stop();
-            return telegramPhotoResult(false);
+            return PhotoUpload::Rejected;  // may have arrived; sending again could duplicate it
         }
         delay(50);
     }
@@ -110,11 +128,21 @@ bool sendPhotoTelegram(camera_fb_t* fb, const char* caption) {
     } else {
         Serial.println("Failed to send photo");
     }
-    return telegramPhotoResult(success);
+    return success ? PhotoUpload::Sent : PhotoUpload::Rejected;
+}
+
+bool sendPhotoTelegram(camera_fb_t* fb, const char* caption) {
+    if (!fb) return telegramPhotoResult(false);
+    AwakeWiFi awake;
+    PhotoUpload result = PhotoUpload::NotDelivered;
+    for (int attempt = 0; attempt < kUploadAttempts && result == PhotoUpload::NotDelivered; ++attempt)
+        result = uploadPhoto(fb, caption);
+    return telegramPhotoResult(result == PhotoUpload::Sent);
 }
 
 void sendMessageTelegram(const String& message) {
     if (!bot) return;
+    AwakeWiFi awake;
     deviceRecordTelegram(bot->sendMessage(CHAT_ID, deviceTag() + "\n" + message, ""));
 }
 
@@ -130,6 +158,7 @@ void sendMessageWithWebAppTelegram(const String& message, const String& buttonTe
     btn["web_app"]["url"] = webAppUrl;
     String keyboard;
     serializeJson(kbDoc, keyboard);
+    AwakeWiFi awake;
     deviceRecordTelegram(bot->sendMessageWithInlineKeyboard(CHAT_ID, message, "", keyboard));
 }
 

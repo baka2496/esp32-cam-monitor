@@ -981,6 +981,28 @@ static void testUprightImages() {
     std::cout<<"upright images: rotation of photos and model input, dim-frame stretch, fallback and two-frame alert confirmation passed\n";
 }
 
+static void testWeakLinkUpload() {
+    setupSensor(); WiFi.sleepEnabled=true;
+    String error;
+    auto send=[&] { return deviceSendPhoto(FRAMESIZE_VGA,"weak",error); };
+    // Slow but moving: longer than 10 s in total still arrives, on one connection, with Wi-Fi awake.
+    telegramWriteLimit=100; telegramWriteMs=1000; telegramConnects=0; telegramSentAsleep=false;
+    auto before=millis();
+    assert(send() && millis()-before>10000 && telegramConnects==1);
+    assert(!telegramSentAsleep && WiFi.sleepEnabled); // Back to modem sleep afterwards.
+    // Stalled: give up after 10 s without progress, try once more, then report failure.
+    telegramWriteLimit=0; telegramWriteMs=500; telegramConnects=0; before=millis();
+    assert(!send() && telegramConnects==2 && millis()-before<60000);
+    // An unreachable server is tried twice; a refused photo is not sent again.
+    telegramWriteLimit=1024; telegramWriteMs=0; telegramConnectSuccess=false; telegramConnects=0;
+    assert(!send() && telegramConnects==2);
+    telegramConnectSuccess=true; telegramConnects=0;
+    const String ok=telegramHttpResponse; telegramHttpResponse="HTTP/1.1 400 Bad Request\r\n\r\n{\"ok\":false}";
+    assert(!send() && telegramConnects==1);
+    telegramHttpResponse=ok; assert(send());
+    std::cout<<"weak link: slow uploads finish, stalls retry once, refusals do not, Wi-Fi awake while sending passed\n";
+}
+
 static void testCoolingAndRF() {
     // Active streaming disables modem sleep; idle re-enables modem sleep to keep ESP32 cool.
     streamPrepareWiFi(); assert(!WiFi.sleepEnabled);
@@ -1031,7 +1053,7 @@ int main(int argc,char** argv) {
         return 0;
     }
     testIdentity(); testCamera(); testSharedControl(); testMcp(); testTelegram();
-    testNightCamera(); testStreamLogic(); testNightControl(); testNightInterfaces(); testHermesMode(); testStreamSize(); testStreamAdapter(); testUprightImages(); testCoolingAndRF();
+    testNightCamera(); testStreamLogic(); testNightControl(); testNightInterfaces(); testHermesMode(); testStreamSize(); testStreamAdapter(); testUprightImages(); testWeakLinkUpload(); testCoolingAndRF();
     if(const char* path=getenv("DUMP_TELEGRAM")) {
         // Lets a reviewer render the real replies at phone width.
         if(FILE* out=fopen(path,"wb")) {

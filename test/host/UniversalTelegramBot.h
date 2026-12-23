@@ -8,6 +8,7 @@ inline std::vector<String> telegramKeyboards;
 class UniversalTelegramBot {
 public:
     int longPoll=0, last_message_received=0;
+    unsigned int waitForResponse=1500;
     std::vector<telegramMessage> messages;
     UniversalTelegramBot(const char*,WiFiClientSecure&) {}
     int getUpdates(int) { messages=telegramPending; telegramPending.clear(); last_message_received+=messages.size(); return messages.size(); }
