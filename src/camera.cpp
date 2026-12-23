@@ -91,6 +91,13 @@ bool cameraSetSettings(const CameraSettings& settings) {
     return true;
 }
 
+static constexpr unsigned long kSensorRestMs = 3000;
+
+static void sensorPowerOff() {
+    pinMode(PWDN_GPIO_NUM, OUTPUT);
+    digitalWrite(PWDN_GPIO_NUM, HIGH);
+}
+
 static bool cameraInitWithFormat(pixformat_t format, framesize_t frameSize) {
     // Already in the requested format: only adjust framesize if possible.
     if (g_cameraReady && g_currentFormat == format) {
@@ -157,7 +164,16 @@ static bool cameraInitWithFormat(pixformat_t format, framesize_t frameSize) {
 
     esp_err_t err = esp_camera_init(&config);
     if (err != ESP_OK) {
+        // Seen when switching between photo and detection: the sensor stops answering, and neither
+        // the driver's own 10 ms power pulse nor a restart revives it. Seconds without power do.
+        Serial.printf("Camera not answering (0x%x); power-cycling it\n", err);
+        sensorPowerOff();
+        delay(kSensorRestMs);
+        err = esp_camera_init(&config);
+    }
+    if (err != ESP_OK) {
         Serial.printf("Camera init failed (fmt=%d): 0x%x\n", (int)format, err);
+        sensorPowerOff();  // stay unpowered until the next attempt
         g_initFailStreak++;
         if (g_initFailStreak >= 5) {
             Serial.println("Camera init failed 5 times, restarting...");
@@ -198,8 +214,7 @@ void cameraSleep() {
     esp_camera_deinit();
     g_cameraReady = false;
     g_activeQuality = -1;
-    pinMode(PWDN_GPIO_NUM, OUTPUT);
-    digitalWrite(PWDN_GPIO_NUM, HIGH);
+    sensorPowerOff();
     Serial.println("Camera powered down (idle cooling & quiet RF)");
 }
 

@@ -56,8 +56,11 @@ static uint8_t jpegBytes[1541];
 static uint8_t brokenJpeg[1541];
 static camera_fb_t frame;
 sensor_t* esp_camera_sensor_get() { return &sensor; }
+static int failInits=0;
 esp_err_t esp_camera_init(const camera_config_t* c) {
-    config=*c; ++initCount; sensor.status.framesize=c->frame_size; return ESP_OK;
+    config=*c; ++initCount; sensor.status.framesize=c->frame_size;
+    pinLevels[PWDN_GPIO_NUM]=LOW; // The real driver powers the sensor up before probing it.
+    return failInits>0 && failInits-- ? 0x105 : ESP_OK;
 }
 esp_err_t esp_camera_deinit() { return ESP_OK; }
 camera_fb_t* esp_camera_fb_get() {
@@ -991,12 +994,20 @@ static void testCoolingAndRF() {
     assert(cameraCheckIdle(10000));
     assert(!cameraIsAwake());
     assert(pinLevels[PWDN_GPIO_NUM]==HIGH);
+    // A sensor that stopped answering stays unpowered until the next attempt, then comes back.
+    failInits=2; assert(!cameraInit());
+    assert(pinLevels[PWDN_GPIO_NUM]==HIGH && !cameraIsAwake());
+    // One silent start is retried on the spot after seconds without power, so no photo is lost.
+    failInits=1; auto before=millis(); int starts=initCount;
+    assert(cameraInit() && initCount==starts+2 && millis()-before>=3000);
+    assert(pinLevels[PWDN_GPIO_NUM]==LOW && cameraIsAwake());
+    cameraSleep();
     // Next live frame transparently wakes the sensor back up.
     uint8_t* buf=nullptr; size_t cap=0, len=0;
     assert(cameraStreamFrame(buf,cap,len));
     assert(cameraIsAwake());
     free(buf);
-    std::cout<<"cooling & RF: 16MHz XCLK, idle sensor power-down, transparent wake and WiFi idle sleep passed\n";
+    std::cout<<"cooling & RF: 16MHz XCLK, idle sensor power-down, power-cycle and retry of a silent sensor, transparent wake and WiFi idle sleep passed\n";
 }
 
 int main(int argc,char** argv) {

@@ -51,8 +51,9 @@ void setup() {
 
     // Initialize camera (JPEG mode)
     if (!cameraInit()) {
-        Serial.println("FATAL: Camera init failed, restarting...");
-        delay(3000);
+        // cameraInit() left the sensor unpowered; 10 s off is what revived a hung one on the bench.
+        Serial.println("FATAL: Camera init failed, restarting in 10 s...");
+        delay(10000);
         ESP.restart();
     }
 
