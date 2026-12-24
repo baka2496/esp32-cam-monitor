@@ -21,10 +21,25 @@ static bool telegramPhotoResult(bool success) {
     return success;
 }
 
+// Weak Wi-Fi: a bright 58 KB photo needs more than 10 s, so give up only when nothing moves.
+static constexpr unsigned long kUploadStallMs = 10000;
+static constexpr unsigned long kUploadLimitMs = 60000;
+static constexpr unsigned long kResponseMs = 15000;
+static constexpr int kUploadAttempts = 2;
+
+// Modem sleep slows uploads on a weak link; stay awake while sending.
+struct AwakeWiFi {
+    AwakeWiFi() { streamPrepareWiFi(); }
+    ~AwakeWiFi() { if (!streamActive()) streamIdleWiFi(); }
+};
+
 static bool writeTelegram(WiFiClientSecure& client, const uint8_t* data, size_t length) {
     const unsigned long start = millis();
-    while (length && client.connected() && millis() - start < 10000) {
+    unsigned long progress = start;
+    while (length && client.connected() && millis() - progress < kUploadStallMs &&
+           millis() - start < kUploadLimitMs) {
         const size_t written = client.write(data, length < 1024 ? length : 1024);
+        if (written) progress = millis();
         data += written;
         length -= written;
         delay(1);
@@ -37,20 +52,22 @@ bool telegramCommandsEnabled() { return TELEGRAM_COMMANDS; }
 void telegramInit(WiFiClientSecure& client) {
     bot = new UniversalTelegramBot(BOT_TOKEN, client);
     bot->longPoll = 0;
+    bot->waitForResponse = 5000;  // the default 1.5 s reports delivered messages as failed on weak Wi-Fi
     Serial.println("Telegram bot initialized");
 }
 
-bool sendPhotoTelegram(camera_fb_t* fb, const char* caption) {
-    if (!fb) return telegramPhotoResult(false);
+enum class PhotoUpload { Sent, Rejected, NotDelivered };
 
+static PhotoUpload uploadPhoto(camera_fb_t* fb, const char* caption) {
     Serial.printf("Sending photo (%u bytes) to Telegram...\n", fb->len);
 
     WiFiClientSecure client;
     client.setInsecure();
+    client.setHandshakeTimeout(30);  // seconds; the default 120 would block everything else
 
     if (!client.connect("api.telegram.org", 443)) {
         Serial.println("Failed to connect to Telegram API");
-        return telegramPhotoResult(false);
+        return PhotoUpload::NotDelivered;
     }
 
     String boundary = "----ESP32CAMBoundary";
@@ -87,16 +104,17 @@ bool sendPhotoTelegram(camera_fb_t* fb, const char* caption) {
         !writeTelegram(client, fb->buf, fb->len) ||
         !writeTelegram(client, (const uint8_t*)tail.c_str(), tail.length())) {
         client.stop();
-        return telegramPhotoResult(false);
+        Serial.println("Photo upload did not finish");
+        return PhotoUpload::NotDelivered;
     }
 
     // Read response
     unsigned long timeout = millis();
     while (!client.available()) {
-        if (millis() - timeout > 10000) {
+        if (millis() - timeout > kResponseMs) {
             Serial.println("Telegram response timeout");
             client.stop();
-            return telegramPhotoResult(false);
+            return PhotoUpload::Rejected;  // may have arrived; sending again could duplicate it
         }
         delay(50);
     }
@@ -110,11 +128,21 @@ bool sendPhotoTelegram(camera_fb_t* fb, const char* caption) {
     } else {
         Serial.println("Failed to send photo");
     }
-    return telegramPhotoResult(success);
+    return success ? PhotoUpload::Sent : PhotoUpload::Rejected;
+}
+
+bool sendPhotoTelegram(camera_fb_t* fb, const char* caption) {
+    if (!fb) return telegramPhotoResult(false);
+    AwakeWiFi awake;
+    PhotoUpload result = PhotoUpload::NotDelivered;
+    for (int attempt = 0; attempt < kUploadAttempts && result == PhotoUpload::NotDelivered; ++attempt)
+        result = uploadPhoto(fb, caption);
+    return telegramPhotoResult(result == PhotoUpload::Sent);
 }
 
 void sendMessageTelegram(const String& message) {
     if (!bot) return;
+    AwakeWiFi awake;
     deviceRecordTelegram(bot->sendMessage(CHAT_ID, deviceTag() + "\n" + message, ""));
 }
 
@@ -130,6 +158,7 @@ void sendMessageWithWebAppTelegram(const String& message, const String& buttonTe
     btn["web_app"]["url"] = webAppUrl;
     String keyboard;
     serializeJson(kbDoc, keyboard);
+    AwakeWiFi awake;
     deviceRecordTelegram(bot->sendMessageWithInlineKeyboard(CHAT_ID, message, "", keyboard));
 }
 
@@ -164,7 +193,8 @@ static String buildStatusMessage(const SchedulerState& state) {
     msg += "亮度 " + String(doc["brightness"].as<int>()) + "；對比 " + String(doc["contrast"].as<int>());
     msg += "；飽和度 " + String(doc["saturation"].as<int>()) + "\n";
     msg += "曝光補償 " + String(doc["exposure_level"].as<int>()) + "；增益上限代碼 " + String(doc["gain_ceiling"].as<int>());
-    msg += "；JPEG 品質 " + String(doc["jpeg_quality"].as<int>()) + "\n";
+    msg += "；JPEG 品質 " + String(doc["jpeg_quality"].as<int>());
+    msg += "；照片順時針轉 " + String(doc["rotate_cw"].as<int>()) + " 度\n";
     msg += "即時影片：" + String(!(doc["stream_enabled"] | false) ? "未啟用（config.h 未設定 STREAM_TOKEN）" :
                                  (doc["stream_active"] | false) ? "有人正在觀看" : "可用，輸入 /live 取得連結") + "\n";
     msg += "\nWiFi 訊號：" + String(doc["wifi_rssi_dbm"].as<int>()) + " dBm\n";
@@ -203,6 +233,7 @@ static String buildHelpMessage() {
         "/camera <JSON>－調畫質，例如 /camera {\"exposure_level\":1,\"jpeg_quality\":8}\n"
         "可調 brightness、contrast、saturation、exposure_level（-2～2）、gain_ceiling（0～6，6＝128 倍）、"
         "jpeg_quality（8～20）、manual_exposure（0＝自動，1～1200＝固定曝光）\n"
+        "照片歪了：/camera {\"rotate_cw\":270}，順時針轉 0、90、180 或 270 度，要單獨送\n"
         "/monitor_on、/monitor_off－定期拍照開關\n"
         "/monitor_interval <秒>－監控間隔\n"
         "/ai_on、/ai_off－定期人物偵測開關\n"

@@ -9,16 +9,19 @@
 #undef MCP_AUTH_TOKEN
 #undef DEVICE_NAME
 #undef STREAM_TOKEN
+#undef CAMERA_ROTATE_CW
 #define BOT_TOKEN "host-test-bot-token"
 #define CHAT_ID "host-test-chat"
 #define MCP_AUTH_TOKEN "host-test-token-not-a-secret-123456"
 #define DEVICE_NAME ""
+#define CAMERA_ROTATE_CW 0
 #define STREAM_TOKEN "host-stream-key-0123456789"
 // Runtime switch so one binary can test both normal and Hermes send-only modes.
 static bool hostTelegramCommands=true;
 #undef TELEGRAM_COMMANDS
 #define TELEGRAM_COMMANDS hostTelegramCommands
 #include "../../src/device_identity.cpp"
+#include "../../src/gray_image.cpp"
 #include "../../src/camera.cpp"
 #include "../../src/device_control.cpp"
 #include "../../src/telegram.cpp"
@@ -29,9 +32,16 @@ static bool hostTelegramCommands=true;
 static PersonDetectionResult nextDetection;
 static float calledMinimum=0,calledMargin=0;
 static int inferenceCalls=0;
+static int onlyFirstHits=0;  // >0: this many hits, then "no person"
 PersonDetectionResult runPersonDetection(float minimum,float margin) {
     ++inferenceCalls; calledMinimum=minimum; calledMargin=margin;
-    delay(nextDetection.durationMs); return nextDetection;
+    delay(nextDetection.durationMs);
+    if(onlyFirstHits>0 && --onlyFirstHits==0) {
+        const PersonDetectionResult hit=nextDetection;
+        nextDetection={true,false,0.46f,0.54f,5600,"","no person"};
+        return hit;
+    }
+    return nextDetection;
 }
 
 static sensor_t sensor;
@@ -46,8 +56,11 @@ static uint8_t jpegBytes[1541];
 static uint8_t brokenJpeg[1541];
 static camera_fb_t frame;
 sensor_t* esp_camera_sensor_get() { return &sensor; }
+static int failInits=0;
 esp_err_t esp_camera_init(const camera_config_t* c) {
-    config=*c; ++initCount; sensor.status.framesize=c->frame_size; return ESP_OK;
+    config=*c; ++initCount; sensor.status.framesize=c->frame_size;
+    pinLevels[PWDN_GPIO_NUM]=LOW; // The real driver powers the sensor up before probing it.
+    return failInits>0 && failInits-- ? 0x105 : ESP_OK;
 }
 esp_err_t esp_camera_deinit() { return ESP_OK; }
 camera_fb_t* esp_camera_fb_get() {
@@ -59,11 +72,13 @@ camera_fb_t* esp_camera_fb_get() {
         if(sensor.status.framesize==FRAMESIZE_UXGA) { width=1600; height=1200; }
         else if(sensor.status.framesize==FRAMESIZE_XGA) { width=1024; height=768; }
         else if(sensor.status.framesize==FRAMESIZE_VGA) { width=640; height=480; }
+        else if(sensor.status.framesize==FRAMESIZE_HD) { width=1280; height=720; }
         else if(sensor.status.framesize==FRAMESIZE_CIF) { width=400; height=296; }
         else if(sensor.status.framesize==FRAMESIZE_HVGA) { width=480; height=320; }
         else if(sensor.status.framesize==FRAMESIZE_QVGA) { width=320; height=240; }
         else { width=800; height=600; }
     }
+    if(!gray) { mockJpegWidth=width; mockJpegHeight=height; }
     const bool broken=!gray && corruptFrames>0;
     if(broken) --corruptFrames;
     frame={gray?pixels:(broken?brokenJpeg:jpegBytes),gray?sizeof(pixels):size_t(1541),width,height,
@@ -869,6 +884,125 @@ static void testStreamAdapter() {
     std::cout<<"stream adapter: shrinks on sustained slowness, grows back, ignores one late frame, no flapping\n";
 }
 
+static void testUprightImages() {
+    // Rotation helper: a 3x3 and a 4x4 picture against hand-written answers.
+    const uint8_t three[9]={1,2,3,4,5,6,7,8,9};
+    const std::map<int,std::vector<uint8_t>> turned={
+        {0,{1,2,3,4,5,6,7,8,9}},{90,{7,4,1,8,5,2,9,6,3}},{180,{9,8,7,6,5,4,3,2,1}},{270,{3,6,9,2,5,8,1,4,7}}};
+    for(const auto& item:turned) {
+        uint8_t image[9]; memcpy(image,three,9); rotateSquareGray(image,3,item.first);
+        assert(std::vector<uint8_t>(image,image+9)==item.second);
+    }
+    for(int degrees:{90,180,270}) {
+        uint8_t image[16]; for(int i=0;i<16;++i) image[i]=i;
+        rotateSquareGray(image,4,degrees);
+        for(int y=0;y<4;++y) for(int x=0;x<4;++x) {
+            const int dx=degrees==90?3-y:degrees==180?3-x:y, dy=degrees==90?x:degrees==180?3-y:3-x;
+            assert(image[dy*4+dx]==y*4+x);
+        }
+    }
+    // Dim frames are stretched, bright and featureless ones are left alone.
+    std::vector<uint8_t> dim(96*96); for(size_t i=0;i<dim.size();++i) dim[i]=10+i%40;
+    assert(stretchGray(dim.data(),dim.size(),8));
+    assert(*std::max_element(dim.begin(),dim.end())>=215 && *std::min_element(dim.begin(),dim.end())<=16);
+    std::vector<uint8_t> bright(96*96); for(size_t i=0;i<bright.size();++i) bright[i]=i%256;
+    const auto brightBefore=bright; assert(!stretchGray(bright.data(),bright.size(),8) && bright==brightBefore);
+    std::vector<uint8_t> flat(96*96,3); assert(!stretchGray(flat.data(),flat.size(),8) && flat[0]==3);
+    std::vector<uint8_t> noise(96*96); for(size_t i=0;i<noise.size();++i) noise[i]=2+i%5;
+    assert(stretchGray(noise.data(),noise.size(),8) && *std::max_element(noise.begin(),noise.end())<=40); // Gain is capped.
+
+    preferencesData.clear(); state=SchedulerState{}; assert(deviceControlInit(state));
+    String error;
+    assert(snapshot()["rotate_cw"]==0);
+    auto fb=capturePhoto(FRAMESIZE_VGA); assert(fb && fb->buf==jpegBytes && fb->width==640); cameraPhotoReturn(fb);
+    for(const char* bad:{"{\"rotate_cw\":45}","{\"rotate_cw\":360}","{\"rotate_cw\":-90}","{\"rotate_cw\":true}",
+                         "{\"rotate_cw\":\"270\"}","{\"rotate_cw\":270,\"brightness\":1}"})
+        assert(!configure("camera",bad,error) && snapshot()["rotate_cw"]==0);
+    preferencesFailSave=true;
+    assert(!configure("camera","{\"rotate_cw\":270}",error) && snapshot()["rotate_cw"]==0);
+    preferencesFailSave=false;
+
+    // Every pixel of a real-size photo lands where the turned picture needs it, in BGR for the encoder.
+    for(int degrees:{90,180,270}) for(framesize_t size:{FRAMESIZE_VGA,FRAMESIZE_HD}) {
+        assert(configure("camera","{\"rotate_cw\":"+std::to_string(degrees)+"}",error));
+        const int held=getCount-returnCount;
+        fb=capturePhoto(size); assert(fb);
+        const size_t w=mockJpegWidth, h=mockJpegHeight;
+        assert(getCount-returnCount==held); // The driver buffer is already back while we send the copy.
+        assert(fb->width==(degrees==180?w:h) && fb->height==(degrees==180?h:w) && fb->format==PIXFORMAT_JPEG);
+        assert(encodedWidth==fb->width && encodedHeight==fb->height && cameraJpegLooksComplete(fb->buf,fb->len));
+        for(size_t y=0;y<h;++y) for(size_t x=0;x<w;++x) {
+            const size_t dx=degrees==90?h-1-y:degrees==180?w-1-x:y, dy=degrees==90?x:degrees==180?h-1-y:w-1-x;
+            const auto rgb=mockJpegPixel(x,y); const uint8_t* out=&encodedPixels[(dy*encodedWidth+dx)*3];
+            assert(out[0]==rgb[2] && out[1]==rgb[1] && out[2]==rgb[0]);
+        }
+        cameraPhotoReturn(fb);
+        assert(getCount-returnCount==held);
+    }
+    fb=capturePhoto(FRAMESIZE_UXGA); assert(fb && fb->width==768 && fb->height==1024); cameraPhotoReturn(fb);
+    // Rotation trouble must never cost the owner the photo itself.
+    for(bool* failure:{&failFullDecode,&failJpegEncode}) {
+        *failure=true; fb=capturePhoto(FRAMESIZE_VGA); assert(fb && fb->buf==jpegBytes && fb->width==640);
+        cameraPhotoReturn(fb); *failure=false;
+    }
+    assert(getCount==returnCount+failedGetCount);
+    // The model sees the same upright view.
+    uint8_t gray[96*96]; assert(captureGray96(gray,sizeof(gray)));
+    assert(gray[95*96+0]==pixels[0] && gray[0]==pixels[95] && gray[95*96+95]==pixels[95*96]);
+    // Saved across reboot; damaged values fall back to the configured default.
+    state=SchedulerState{}; assert(deviceControlInit(state) && snapshot()["rotate_cw"]==270);
+    preferencesData["remote-monitor/rotate_cw"]={'4','5'};
+    state=SchedulerState{}; assert(deviceControlInit(state) && snapshot()["rotate_cw"]==0);
+    // Alerts, manual Telegram photos and MCP images all carry the upright copy.
+    delay(3000);
+    assert(payload(mcpExchange(call("camera_configure","{\"rotate_cw\":270}")))["result"]["structuredContent"]["rotate_cw"]==270);
+    delay(3000);
+    assert(payload(mcpExchange(call("camera_configure","{\"rotate_cw\":45}")))["result"]["isError"]==true);
+    assert(payload(mcpExchange(call("camera_configure","{\"rotate_cw\":271}")))["error"]["code"]==-32602);
+    delay(3000);
+    const std::string upright=payload(mcpExchange(call("camera_capture","{\"resolution\":\"vga\"}")))["result"]["content"][0]["data"];
+    assert(upright=="/9hVUCH/2Q==");
+    const std::string uprightJpeg("\xFF\xD8UP!\xFF\xD9",7);
+    assert(deviceSendPhoto(FRAMESIZE_VGA,"manual",error) && telegramRequests.back().find(uprightJpeg)!=std::string::npos);
+
+    // One stray hit is checked again and stays silent; two in a row alert with the upright photo.
+    goodDetection(); onlyFirstHits=1;
+    auto sends=telegramRequests.size(); int runs=inferenceCalls;
+    deviceRunScheduledAI();
+    assert(telegramRequests.size()==sends && inferenceCalls==runs+2);
+    onlyFirstHits=0; goodDetection(); runs=inferenceCalls;
+    deviceRunScheduledAI();
+    assert(telegramRequests.size()==sends+1 && inferenceCalls==runs+2);
+    assert(telegramRequests.back().find(uprightJpeg)!=std::string::npos);
+    nextDetection={true,false,0.2f,0.8f,5600,"","no person"}; runs=inferenceCalls;
+    deviceRunScheduledAI(); assert(inferenceCalls==runs+1); // Empty rooms cost no extra inference.
+    goodDetection();
+    assert(configure("camera","{\"rotate_cw\":0}",error));
+    std::cout<<"upright images: rotation of photos and model input, dim-frame stretch, fallback and two-frame alert confirmation passed\n";
+}
+
+static void testWeakLinkUpload() {
+    setupSensor(); WiFi.sleepEnabled=true;
+    String error;
+    auto send=[&] { return deviceSendPhoto(FRAMESIZE_VGA,"weak",error); };
+    // Slow but moving: longer than 10 s in total still arrives, on one connection, with Wi-Fi awake.
+    telegramWriteLimit=100; telegramWriteMs=1000; telegramConnects=0; telegramSentAsleep=false;
+    auto before=millis();
+    assert(send() && millis()-before>10000 && telegramConnects==1);
+    assert(!telegramSentAsleep && WiFi.sleepEnabled); // Back to modem sleep afterwards.
+    // Stalled: give up after 10 s without progress, try once more, then report failure.
+    telegramWriteLimit=0; telegramWriteMs=500; telegramConnects=0; before=millis();
+    assert(!send() && telegramConnects==2 && millis()-before<60000);
+    // An unreachable server is tried twice; a refused photo is not sent again.
+    telegramWriteLimit=1024; telegramWriteMs=0; telegramConnectSuccess=false; telegramConnects=0;
+    assert(!send() && telegramConnects==2);
+    telegramConnectSuccess=true; telegramConnects=0;
+    const String ok=telegramHttpResponse; telegramHttpResponse="HTTP/1.1 400 Bad Request\r\n\r\n{\"ok\":false}";
+    assert(!send() && telegramConnects==1);
+    telegramHttpResponse=ok; assert(send());
+    std::cout<<"weak link: slow uploads finish, stalls retry once, refusals do not, Wi-Fi awake while sending passed\n";
+}
+
 static void testCoolingAndRF() {
     // Active streaming disables modem sleep; idle re-enables modem sleep to keep ESP32 cool.
     streamPrepareWiFi(); assert(!WiFi.sleepEnabled);
@@ -882,12 +1016,20 @@ static void testCoolingAndRF() {
     assert(cameraCheckIdle(10000));
     assert(!cameraIsAwake());
     assert(pinLevels[PWDN_GPIO_NUM]==HIGH);
+    // A sensor that stopped answering stays unpowered until the next attempt, then comes back.
+    failInits=2; assert(!cameraInit());
+    assert(pinLevels[PWDN_GPIO_NUM]==HIGH && !cameraIsAwake());
+    // One silent start is retried on the spot after seconds without power, so no photo is lost.
+    failInits=1; auto before=millis(); int starts=initCount;
+    assert(cameraInit() && initCount==starts+2 && millis()-before>=3000);
+    assert(pinLevels[PWDN_GPIO_NUM]==LOW && cameraIsAwake());
+    cameraSleep();
     // Next live frame transparently wakes the sensor back up.
     uint8_t* buf=nullptr; size_t cap=0, len=0;
     assert(cameraStreamFrame(buf,cap,len));
     assert(cameraIsAwake());
     free(buf);
-    std::cout<<"cooling & RF: 16MHz XCLK, idle sensor power-down, transparent wake and WiFi idle sleep passed\n";
+    std::cout<<"cooling & RF: 16MHz XCLK, idle sensor power-down, power-cycle and retry of a silent sensor, transparent wake and WiFi idle sleep passed\n";
 }
 
 int main(int argc,char** argv) {
@@ -911,7 +1053,7 @@ int main(int argc,char** argv) {
         return 0;
     }
     testIdentity(); testCamera(); testSharedControl(); testMcp(); testTelegram();
-    testNightCamera(); testStreamLogic(); testNightControl(); testNightInterfaces(); testHermesMode(); testStreamSize(); testStreamAdapter(); testCoolingAndRF();
+    testNightCamera(); testStreamLogic(); testNightControl(); testNightInterfaces(); testHermesMode(); testStreamSize(); testStreamAdapter(); testUprightImages(); testWeakLinkUpload(); testCoolingAndRF();
     if(const char* path=getenv("DUMP_TELEGRAM")) {
         // Lets a reviewer render the real replies at phone width.
         if(FILE* out=fopen(path,"wb")) {

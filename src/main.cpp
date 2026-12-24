@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
+#include <esp_task_wdt.h>
 #include "config.h"
 #include "camera.h"
 #include "telegram.h"
@@ -14,6 +15,10 @@
 
 static WiFiClientSecure secureClient;
 static SchedulerState schedulerState;
+static unsigned long lastOnline = 0;
+// Nobody can reach a board that is stuck or off Wi-Fi, so it has to restart by itself.
+static constexpr unsigned long kOfflineRestartMs = 5UL * 60 * 1000;
+static constexpr uint32_t kStuckRestartSec = 300;  // longer than the slowest alert with retries
 
 static void connectWiFi() {
     if (WiFi.status() == WL_CONNECTED) return;
@@ -51,8 +56,9 @@ void setup() {
 
     // Initialize camera (JPEG mode)
     if (!cameraInit()) {
-        Serial.println("FATAL: Camera init failed, restarting...");
-        delay(3000);
+        // cameraInit() left the sensor unpowered; 10 s off is what revived a hung one on the bench.
+        Serial.println("FATAL: Camera init failed, restarting in 10 s...");
+        delay(10000);
         ESP.restart();
     }
 
@@ -93,6 +99,9 @@ void setup() {
 
     sendMessageWithWebAppTelegram("🟢 監視器已上線", "📹 開啟即時畫面", streamRemoteViewerUrl());
 
+    lastOnline = millis();
+    esp_task_wdt_init(kStuckRestartSec, true);
+    enableLoopWDT();
     Serial.println("Setup complete!");
 }
 
@@ -102,10 +111,15 @@ void loop() {
         Serial.println("WiFi disconnected, reconnecting...");
         connectWiFi();
         if (WiFi.status() != WL_CONNECTED) {
+            if (millis() - lastOnline > kOfflineRestartMs) {
+                Serial.println("WiFi unavailable for 5 minutes, restarting...");
+                ESP.restart();
+            }
             delay(5000);
             return;
         }
     }
+    lastOnline = millis();
 
     if (handleMcpClient(schedulerState)) return;
 
