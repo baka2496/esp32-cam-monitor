@@ -444,6 +444,18 @@ static void testMcp() {
     assert(sent["result"]["isError"]!=true && telegramRequests.size()==beforeSend+1);
     assert(sent["result"]["structuredContent"]["device_id"]==deviceId());
     assert(sent["result"]["structuredContent"]["device_name"]==deviceDisplayName());
+    // The caption says who asked for the photo in plain words, and test shots say so:
+    // an unexplained "MCP" caption once looked like the camera kept taking photos by itself.
+    auto lastCaptionHas=[](const char* text) { return telegramRequests.back().find(text)!=std::string::npos; };
+    assert(lastCaptionHas("📷 手動拍照（由電腦或 Hermes 下指令）") && !lastCaptionHas("MCP") && !lastCaptionHas("測試"));
+    delay(3000);
+    assert(payload(mcpExchange(call("camera_send_telegram","{\"resolution\":\"vga\",\"test\":true}")))["result"]["isError"]!=true);
+    assert(lastCaptionHas("🧪 測試照片（檢查傳送，可以刪除）") && !lastCaptionHas("手動拍照") && !lastCaptionHas("MCP"));
+    delay(3000);
+    assert(payload(mcpExchange(call("camera_send_telegram","{\"test\":false}")))["result"]["isError"]!=true && lastCaptionHas("手動拍照"));
+    const auto beforeBadTest=telegramRequests.size();
+    assert(payload(mcpExchange(call("camera_send_telegram","{\"test\":\"yes\"}")))["error"]["code"]==-32602);
+    assert(telegramRequests.size()==beforeBadTest);
     delay(3000); telegramConnectSuccess=false;
     assert(payload(mcpExchange(call("camera_send_telegram")))["result"]["isError"]==true);
     telegramConnectSuccess=true;
@@ -514,6 +526,7 @@ static void testTelegram() {
         assert(telegramRequests.back().find(deviceTag())!=std::string::npos);
     }
     const auto count=telegramRequests.size(); telegramCommand("/photo");
+    assert(telegramRequests.back().find("📷 手動拍照（從 Telegram 下指令）")!=std::string::npos);
     assert(telegramRequests.size()==count+1);
     telegramCommand("/photo invalid"); assert(telegramRequests.size()==count+1);
     delay(3000);

@@ -329,7 +329,7 @@ static void handleCommand(const String& text, SchedulerState& state) {
         String error;
         if (!deviceActionReady(error)) { sendMessageTelegram(error); return; }
         if (command == "/photo") {
-            if (!deviceSendPhoto(resolution, "手動拍照", error)) sendMessageTelegram("❌ " + error);
+            if (!deviceSendPhoto(resolution, "📷 手動拍照（從 Telegram 下指令）", error)) sendMessageTelegram("❌ " + error);
         } else if (!deviceDetect(error) && streamActive()) {
             sendMessageTelegram("❌ " + error);  // No new result: do not show the previous one.
         } else {
