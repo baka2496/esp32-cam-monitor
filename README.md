@@ -78,7 +78,7 @@ Telegram 只接受 `CHAT_ID`，照片固定傳到該 chat。MCP 共 **9 個工�
 | 功能 | Telegram | MCP |
 |------|----------|-----|
 | 拍照回傳 | `/photo [解析度]` | `camera_capture`：回圖給 Agent |
-| 拍照傳 Telegram | `/photo [解析度]` | `camera_send_telegram`：回傳送達結果 |
+| 拍照傳 Telegram | `/photo [解析度]` | `camera_send_telegram`：回傳送達結果；照片下方會寫是誰下的指令，加 `test: true` 則標成「測試照片」 |
 | 調畫質並保存 | `/camera <JSON>` | `camera_configure` |
 | 調監控／AI 開關及間隔並保存 | `/monitor <JSON>` | `monitor_configure` |
 | 立即偵測一次、取得分數 | `/detect` | `detection_run` |
