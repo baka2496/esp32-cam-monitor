@@ -15,26 +15,11 @@ bool shouldRunMonitor(const SchedulerState& state) {
     return (now - state.lastMonitorTime) >= intervalMsFromSec(state.monitorIntervalSec);
 }
 
-bool shouldRunAI(const SchedulerState& state) {
-    if (!state.aiEnabled || state.aiRunning) return false;
-    unsigned long now = millis();
-    return (now - state.lastAITime) >= intervalMsFromSec(state.aiIntervalSec);
-}
-
 void markMonitorRunning(SchedulerState& state) {
     state.monitorRunning = true;
-}
-
-void markAIRunning(SchedulerState& state) {
-    state.aiRunning = true;
 }
 
 void markMonitorDone(SchedulerState& state) {
     state.lastMonitorTime = millis();
     state.monitorRunning = false;
-}
-
-void markAIDone(SchedulerState& state) {
-    state.lastAITime = millis();
-    state.aiRunning = false;
 }

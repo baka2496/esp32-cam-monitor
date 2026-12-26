@@ -9,7 +9,7 @@
 #define CHAT_ID "your-chat-id"
 // 1 = this board answers Telegram commands itself (needs its own bot).
 // 0 = send-only: reuse the bot Hermes Agent already runs. Hermes controls the
-//     camera over LAN MCP; this board only pushes alerts/photos. Never let two
+//     camera over LAN MCP; this board only pushes photos. Never let two
 //     programs poll one bot: Telegram hands each message to only one of them.
 #define TELEGRAM_COMMANDS 1
 
@@ -26,36 +26,18 @@
 #define DEVICE_NAME ""
 
 // First-boot defaults; Telegram/MCP changes are saved in NVS and override these.
-// Local person detection (TFLite Micro person_detection)
-// Both conditions must pass to trigger alert (reduces empty-room false positives).
-#ifndef PERSON_SCORE_MARGIN
-#define PERSON_SCORE_MARGIN 0.20f  // person must beat no_person by this much
-#endif
-#ifndef PERSON_MIN_SCORE
-#define PERSON_MIN_SCORE 0.70f    // absolute confidence after dequant (~0..1)
-#endif
-
-// Clockwise degrees that turn this camera's photos upright: 0, 90, 180 or 270. Also used for the
-// person model, which misses people lying sideways. First-boot value; rotate_cw changes it later.
+// Clockwise degrees that turn this camera's photos upright: 0, 90, 180 or 270.
+// First-boot value; rotate_cw changes it later.
 #ifndef CAMERA_ROTATE_CW
 #define CAMERA_ROTATE_CW 0
 #endif
 
-// After a person alert photo is sent, suppress further alerts for this many seconds.
-// 0 = disabled. Also adjustable through Telegram and MCP.
-#ifndef ALERT_COOLDOWN_SEC
-#define ALERT_COOLDOWN_SEC 0
-#endif
-
 // First-boot default intervals (seconds); saved settings survive reboot.
 #define DEFAULT_MONITOR_INTERVAL_SEC 10
-#define DEFAULT_AI_INTERVAL_SEC 10
 
 // Allowed intervals (seconds).
 #define MIN_MONITOR_INTERVAL_SEC 3
-#define MIN_AI_INTERVAL_SEC 3
 #define MAX_MONITOR_INTERVAL_SEC 86400
-#define MAX_AI_INTERVAL_SEC 86400
 
 // Optional HTTPS base URL (e.g. Tailscale Serve https://host.ts.net:8443) to attach
 // a Telegram Mini App live-view button on boot notifications. Leave empty to skip.

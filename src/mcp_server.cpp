@@ -9,7 +9,6 @@
 #include <WiFi.h>
 #include <mbedtls/base64.h>
 #include <string>
-#include <math.h>
 
 #ifndef MCP_AUTH_TOKEN
 #define MCP_AUTH_TOKEN ""
@@ -24,15 +23,12 @@ constexpr size_t maxBody = 2048;
 constexpr unsigned long requestTimeoutMs = 1500;
 
 const char toolsJson[] = R"json([
- {"name":"camera_status","description":"Read all shared settings, camera mode (day/night/custom), live-view state, free memory, WiFi, latest detection and operation health. Gain and white balance are automatic; exposure is automatic unless manual_exposure > 0. On-board LEDs are always forced off.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
+ {"name":"camera_status","description":"Read all shared settings, camera mode (day/night/custom), live-view state, free memory, WiFi and operation health. Gain and white balance are automatic; exposure is automatic unless manual_exposure > 0. On-board LEDs are always forced off.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
  {"name":"camera_capture","description":"Take a fresh JPEG and return it as an MCP image, without sending it to Telegram. Wait at least 3 seconds between actions. Without PSRAM, resolution falls back to CIF.","inputSchema":{"type":"object","properties":{"resolution":{"type":"string","enum":["vga","svga","xga","hd","uxga"],"default":"hd"}},"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}},
- {"name":"camera_configure","description":"Update and automatically save image settings across reboot. preset night = exposure_level 2 + gain_ceiling 6 (128x) + automatic exposure; preset day = exposure_level 1 + gain_ceiling 3 (16x) + automatic exposure; a preset must be the only argument. gain_ceiling: 0=2x,1=4x,2=8x,3=16x,4=32x,5=64x,6=128x (more noise). manual_exposure: 0 = automatic, 1..1200 = fixed exposure lines. jpeg_quality: smaller is clearer but larger. stream_size changes only the live video (photos and alerts keep full size) and must be the only argument: auto (default) picks the size from measured speed, shrinking when frames get slow and growing back when the link has room; vga 640x480 clearest, hvga 480x320 about 40% less data, qvga 320x240 about 60% less data; on weak Wi-Fi smaller is smoother. rotate_cw turns photos, alerts and the person model input clockwise so a sideways-mounted camera looks upright (0, 90, 180 or 270) and must be the only argument; live video is not affected, and uxga photos become xga while rotated. Use stream_size auto when the user wants it automatic (自動), qvga for smoother (順一點), vga for clearer (清楚一點). Wait 3 seconds between actions.","inputSchema":{"type":"object","properties":{"preset":{"type":"string","enum":["night","day"]},"stream_size":{"type":"string","enum":["auto","vga","hvga","qvga"]},"rotate_cw":{"type":"integer","minimum":0,"maximum":270},"brightness":{"type":"integer","minimum":-2,"maximum":2},"contrast":{"type":"integer","minimum":-2,"maximum":2},"saturation":{"type":"integer","minimum":-2,"maximum":2},"exposure_level":{"type":"integer","minimum":-2,"maximum":2},"gain_ceiling":{"type":"integer","minimum":0,"maximum":6},"jpeg_quality":{"type":"integer","minimum":8,"maximum":20},"manual_exposure":{"type":"integer","minimum":0,"maximum":1200}},"minProperties":1,"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
- {"name":"monitor_configure","description":"Enable/disable periodic Telegram photos or local person detection; intervals 3..86400 seconds. Automatically saved, including enabled switches, and restored on reboot. Wait 3 seconds between actions.","inputSchema":{"type":"object","properties":{"monitor_enabled":{"type":"boolean"},"ai_enabled":{"type":"boolean"},"monitor_interval_sec":{"type":"integer","minimum":3,"maximum":86400},"ai_interval_sec":{"type":"integer","minimum":3,"maximum":86400}},"minProperties":1,"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":true}},
- {"name":"detection_run","description":"Run local person detection once and return success, person/no-person scores, decision, duration and uptime. Does not enable periodic AI or send an alert. Failure is distinct from no person. Wait 3 seconds between actions.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}},
- {"name":"detection_status","description":"Read the latest detection attempt, scores, decision, duration, completion uptime and error. No new inference. Results clear on reboot; available=false before the first run.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
- {"name":"detection_configure","description":"Update and automatically save person score thresholds (0..1) and alert cooldown seconds (0..86400, 0 disables cooldown). Shared with Telegram and scheduled AI. Wait 3 seconds between actions.","inputSchema":{"type":"object","properties":{"person_min_score":{"type":"number","minimum":0,"maximum":1},"person_score_margin":{"type":"number","minimum":0,"maximum":1},"alert_cooldown_sec":{"type":"integer","minimum":0,"maximum":86400}},"minProperties":1,"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
+ {"name":"camera_configure","description":"Update and automatically save image settings across reboot. preset night = exposure_level 2 + gain_ceiling 6 (128x) + automatic exposure; preset day = exposure_level 1 + gain_ceiling 3 (16x) + automatic exposure; a preset must be the only argument. gain_ceiling: 0=2x,1=4x,2=8x,3=16x,4=32x,5=64x,6=128x (more noise). manual_exposure: 0 = automatic, 1..1200 = fixed exposure lines. jpeg_quality: smaller is clearer but larger. stream_size changes only the live video (photos keep full size) and must be the only argument: auto (default) picks the size from measured speed, shrinking when frames get slow and growing back when the link has room; vga 640x480 clearest, hvga 480x320 about 40% less data, qvga 320x240 about 60% less data; on weak Wi-Fi smaller is smoother. rotate_cw turns photos clockwise so a sideways-mounted camera looks upright (0, 90, 180 or 270) and must be the only argument; live video is not affected, and uxga photos become xga while rotated. Use stream_size auto when the user wants it automatic (自動), qvga for smoother (順一點), vga for clearer (清楚一點). Wait 3 seconds between actions.","inputSchema":{"type":"object","properties":{"preset":{"type":"string","enum":["night","day"]},"stream_size":{"type":"string","enum":["auto","vga","hvga","qvga"]},"rotate_cw":{"type":"integer","minimum":0,"maximum":270},"brightness":{"type":"integer","minimum":-2,"maximum":2},"contrast":{"type":"integer","minimum":-2,"maximum":2},"saturation":{"type":"integer","minimum":-2,"maximum":2},"exposure_level":{"type":"integer","minimum":-2,"maximum":2},"gain_ceiling":{"type":"integer","minimum":0,"maximum":6},"jpeg_quality":{"type":"integer","minimum":8,"maximum":20},"manual_exposure":{"type":"integer","minimum":0,"maximum":1200}},"minProperties":1,"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
+ {"name":"monitor_configure","description":"Enable/disable periodic Telegram photos; interval 3..86400 seconds. Automatically saved, including the enabled switch, and restored on reboot. Wait 3 seconds between actions.","inputSchema":{"type":"object","properties":{"monitor_enabled":{"type":"boolean"},"monitor_interval_sec":{"type":"integer","minimum":3,"maximum":86400}},"minProperties":1,"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":true}},
  {"name":"camera_send_telegram","description":"Take one fresh photo and send it to the original authorized Telegram chat. Returns delivery status, not image content. resolution defaults to hd; without PSRAM falls back to CIF. Set test to true when only checking delivery, so the caption says it is a test photo. Wait 3 seconds between actions.","inputSchema":{"type":"object","properties":{"resolution":{"type":"string","enum":["vga","svga","xga","hd","uxga"],"default":"hd"},"test":{"type":"boolean","default":false}},"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":true}},
- {"name":"live_view_link","description":"Get the LAN live-video link (MJPEG, about 10 fps VGA) including its private viewing key, for the owner to open in a phone browser on the same WiFi. Share it only with the owner. One viewer at a time; while someone watches, scheduled photos and person detection pause and detection_run fails. Read-only; does not start streaming.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}
+ {"name":"live_view_link","description":"Get the LAN live-video link (MJPEG, about 10 fps VGA) including its private viewing key, for the owner to open in a phone browser on the same WiFi. Share it only with the owner. One viewer at a time; while someone watches, scheduled photos pause. Read-only; does not start streaming.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}
 ])json";
 
 bool writeAll(WiFiClient& client, const char* data, size_t length) {
@@ -92,11 +88,6 @@ void addStructuredText(JsonDocument& reply) {
 
 void addStatus(JsonDocument& reply, const SchedulerState& state) {
     deviceStatus(reply["result"]["structuredContent"].to<JsonObject>(), state);
-    addStructuredText(reply);
-}
-
-void addDetection(JsonDocument& reply) {
-    deviceDetectionStatus(reply["result"]["structuredContent"].to<JsonObject>());
     addStructuredText(reply);
 }
 
@@ -220,10 +211,6 @@ bool validateArguments(const char* name, JsonObjectConst args) {
                 if (!arg.value().is<int>() || arg.value().is<bool>()) return false;
                 const int value = arg.value();
                 if (value < property["minimum"].as<int>() || value > property["maximum"].as<int>()) return false;
-            } else if (!strcmp(type, "number")) {
-                if (!arg.value().is<double>() || arg.value().is<bool>()) return false;
-                const double value = arg.value();
-                if (!isfinite(value) || value < property["minimum"].as<double>() || value > property["maximum"].as<double>()) return false;
             } else if (!strcmp(type, "boolean")) {
                 if (!arg.value().is<bool>()) return false;
             } else if (!strcmp(type, "string")) {
@@ -278,7 +265,6 @@ bool callTool(WiFiClient& client, JsonDocument& reply, JsonObjectConst params, S
     JsonObjectConst args = params["arguments"];
     if (!validateArguments(name, args)) { rpcError(reply, -32602, "Unknown tool or invalid arguments; see tools/list"); return false; }
     if (!strcmp(name, "camera_status")) { addStatus(reply, state); return false; }
-    if (!strcmp(name, "detection_status")) { addDetection(reply); return false; }
     if (!strcmp(name, "live_view_link")) { addLiveLink(reply); return false; }
     String error;
     if (!deviceActionReady(error)) { toolError(reply, error.c_str()); return false; }
@@ -296,16 +282,8 @@ bool callTool(WiFiClient& client, JsonDocument& reply, JsonObjectConst params, S
             reply["result"]["structuredContent"]["sent_to_telegram"] = true;
             addStructuredText(reply);
         } else toolError(reply, error.c_str());
-    } else if (!strcmp(name, "detection_run")) {
-        const bool success = deviceDetect(error);
-        if (!success && streamActive()) toolError(reply, error.c_str());  // paused, no new result
-        else {
-            addDetection(reply);
-            if (!success) reply["result"]["isError"] = true;
-        }
     } else {
-        const char* group = !strcmp(name, "camera_configure") ? "camera" :
-                            !strcmp(name, "monitor_configure") ? "monitor" : "detection";
+        const char* group = !strcmp(name, "camera_configure") ? "camera" : "monitor";
         if (deviceConfigure(group, args, state, error)) addStatus(reply, state);
         else toolError(reply, error.c_str());
     }

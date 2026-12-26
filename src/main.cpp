@@ -6,7 +6,6 @@
 #include "camera.h"
 #include "telegram.h"
 #include "scheduler.h"
-#include "ai_monitor.h"
 #include "mcp_server.h"
 #include "device_control.h"
 #include "device_identity.h"
@@ -18,7 +17,7 @@ static SchedulerState schedulerState;
 static unsigned long lastOnline = 0;
 // Nobody can reach a board that is stuck or off Wi-Fi, so it has to restart by itself.
 static constexpr unsigned long kOfflineRestartMs = 5UL * 60 * 1000;
-static constexpr uint32_t kStuckRestartSec = 300;  // longer than the slowest alert with retries
+static constexpr uint32_t kStuckRestartSec = 300;  // longer than the slowest photo delivery with retries
 
 static void connectWiFi() {
     if (WiFi.status() == WL_CONNECTED) return;
@@ -64,11 +63,6 @@ void setup() {
 
     if (!deviceControlInit(schedulerState)) {
         Serial.println("WARNING: Saved settings unavailable; inspect /status");
-    }
-
-    // Skip boot-time TFLite person detection init unless explicitly enabled (saves ~100 KB RAM & boot heat).
-    if (schedulerState.aiEnabled && !personDetectInit()) {
-        Serial.println("WARNING: Local person detection init failed");
     }
 
     // Connect to WiFi
@@ -126,25 +120,13 @@ void loop() {
     // Handle Telegram commands
     if (handleTelegramMessages(schedulerState)) return;
 
-    // Only one heavy camera/network job per loop (AI preferred when both due).
-    bool heavyJobRan = false;
-
-    // Local person detection: gray inference, then JPEG alert if person found
-    if (shouldRunAI(schedulerState)) {
-        markAIRunning(schedulerState);
-        heavyJobRan = true;
-        Serial.println("Scheduled local person detection...");
-        deviceRunScheduledAI();
-        markAIDone(schedulerState);
-    }
-
     // Periodic monitoring: capture and send photo
-    if (!heavyJobRan && shouldRunMonitor(schedulerState) && streamActive()) {
+    if (shouldRunMonitor(schedulerState) && streamActive()) {
         // Re-sizing the sensor for a photo would freeze the live view for seconds.
         markMonitorRunning(schedulerState);
         Serial.println("Live stream active; scheduled monitor photo skipped");
         markMonitorDone(schedulerState);
-    } else if (!heavyJobRan && shouldRunMonitor(schedulerState)) {
+    } else if (shouldRunMonitor(schedulerState)) {
         markMonitorRunning(schedulerState);
         Serial.println("Scheduled monitor capture...");
         String error;

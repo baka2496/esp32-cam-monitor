@@ -9,8 +9,8 @@
 ## 專案
 
 - **類型**：ESP32-CAM 韌體（PlatformIO / Arduino）
-- **功能**：自適應拍攝／Telegram 拍照／定期監控／本地 TFLite 人物偵測／區網 MCP／區網即時影片／夜間模式
-- **非**：雲端 VLM、ESP-WHO（本板非 S3）、Web 後端
+- **功能**：自適應拍攝／Telegram 拍照／定期監控／區網 MCP／區網即時影片／夜間模式
+- **非**：人物偵測與有人通知（2026-12-27 使用者要求移除，未經同意不要加回）、雲端 VLM、ESP-WHO（本板非 S3）、Web 後端
 
 ## 工作流
 
@@ -27,7 +27,7 @@
 ```text
 platform = espressif32@6.12.0   # 強制，勿隨意升級
 board = esp32cam
-lib: TensorFlowLite_ESP32, UniversalTelegramBot, ArduinoJson
+lib: UniversalTelegramBot, ArduinoJson
 upload_port = COM3（可改）
 ```
 
@@ -39,11 +39,10 @@ pio device monitor --port COM3 --baud 115200
 
 ## 模組邊界
 
-- **main**：loop 內同輪只跑一個重型任務；AI 優先；cooldown  
+- **main**：loop 內同輪只跑一個重型任務  
 - **scheduler**：完成後 `mark*Done` 才更新時間戳  
-- **camera**：lazy format；config 零初始化；init 連敗可重啟  
-- **ai_monitor**：結構化推論結果，明確區分失敗與無人
-- **device_control**：兩入口共用設定／操作、NVS 原子保存、最近結果與 health
+- **camera**：config 零初始化；init 連敗可重啟  
+- **device_control**：兩入口共用設定／操作、NVS 原子保存與 health
 - **telegram**：授權 chat、間隔 3～86400  
 - **mcp_server**：主 loop 串行處理；驗證同子網、金鑰、Host／Origin、輸入及操作間隔
 
@@ -51,10 +50,8 @@ pio device monitor --port COM3 --baud 115200
 
 | 鍵 | 說明 |
 |----|------|
-| `PERSON_MIN_SCORE` / `PERSON_SCORE_MARGIN` | 首次預設雙門檻；兩入口可調並保存 |
 | `CAMERA_ROTATE_CW` | 首次預設照片轉正角度（0／90／180／270）；`rotate_cw` 可調並保存 |
-| `ALERT_COOLDOWN_SEC` | 首次預設警報冷卻，0=關；兩入口可調並保存 |
-| `DEFAULT_*_INTERVAL_SEC` | 預設間隔 |
+| `DEFAULT_MONITOR_INTERVAL_SEC` | 預設間隔 |
 | `MIN_*` / `MAX_*` | 間隔上下限 |
 
 ## 安全

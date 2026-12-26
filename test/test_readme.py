@@ -27,6 +27,11 @@ class ReadmeTest(unittest.TestCase):
         # README kept describing esp32cam_yolo_watcher.py after PR #16 deleted it.
         self.assertEqual(missing_files((ROOT / "README.md").read_text(encoding="utf-8")), [])
 
+    def test_removed_person_detection_is_not_advertised(self) -> None:
+        text = (ROOT / "README.md").read_text(encoding="utf-8").replace("從有人物偵測的舊版升級", "")
+        self.assertEqual([word for word in ("人物偵測", "人物警報", "TFLite", "/detect", "/ai_", "ai_enabled", "9 個")
+                          if word in text], [])
+
     def test_check_catches_a_deleted_file(self) -> None:
         self.assertEqual(missing_files("`tools/gone.py` `gone.py` [x](docs/gone.png)"),
                          ["tools/gone.py", "gone.py", "docs/gone.png"])

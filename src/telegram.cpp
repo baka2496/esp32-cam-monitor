@@ -162,29 +162,12 @@ void sendMessageWithWebAppTelegram(const String& message, const String& buttonTe
     deviceRecordTelegram(bot->sendMessageWithInlineKeyboard(CHAT_ID, message, "", keyboard));
 }
 
-static String detectionMessage(JsonObjectConst result) {
-    if (!(result["available"] | false)) return "尚無偵測紀錄\n";
-    String msg = "完成時間：開機後 " + String(result["completed_uptime_sec"].as<unsigned long>()) + " 秒\n";
-    if (!(result["success"] | false)) return msg + "❌ 偵測失敗：" + String(result["error"] | "未知錯誤") + "\n";
-    msg += (result["person_detected"] | false) ? "👤 結果：有人\n" : "結果：沒有人\n";
-    msg += "有人分數：" + String(result["person_score"].as<float>(), 3);
-    msg += "；無人分數：" + String(result["no_person_score"].as<float>(), 3);
-    return msg + "\n耗時：" + String(result["duration_ms"].as<unsigned long>()) + " ms\n";
-}
-
 static String buildStatusMessage(const SchedulerState& state) {
     JsonDocument doc;
     deviceStatus(doc.to<JsonObject>(), state);
     String msg = "=== 系統狀態 ===\n";
     msg += deviceConnectionMessage() + "\n\n";
     msg += "定期監控：" + String(state.monitorEnabled ? "開啟" : "關閉") + "，間隔 " + String(state.monitorIntervalSec) + " 秒\n";
-    msg += "人物偵測：" + String(state.aiEnabled ? "開啟" : "關閉") + "，間隔 " + String(state.aiIntervalSec) + " 秒\n";
-    msg += "最低分數：" + String(doc["person_min_score"].as<float>(), 3);
-    msg += "；分數差：" + String(doc["person_score_margin"].as<float>(), 3) + "\n";
-    msg += "警報冷卻：" + String(doc["alert_cooldown_sec"].as<int>()) + " 秒（0 為關閉）\n";
-    msg += "冷卻剩餘：" + String(doc["alert_cooldown_remaining_sec"].as<unsigned long>()) + " 秒\n";
-    msg += "傳送失敗後重試間隔：" + String(doc["alert_retry_cooldown_sec"].as<int>());
-    msg += " 秒，剩餘 " + String(doc["alert_retry_remaining_sec"].as<unsigned long>()) + " 秒\n";
     const String mode = doc["camera_mode"].as<const char*>();
     msg += "\n相機模式：" + String(mode == "night" ? "夜間" : mode == "day" ? "白天" : "自訂");
     msg += "；曝光：" + String((doc["automatic_exposure"] | false) ? String("自動") :
@@ -204,10 +187,10 @@ static String buildStatusMessage(const SchedulerState& state) {
     msg += "開機秒數：" + String(doc["uptime_sec"].as<unsigned long>()) + "\n";
     msg += "設定保存：" + String((doc["settings_persisted"] | false) ? "已保存" : "未保存／使用預設") + "\n";
     if (!doc["settings_error"].isNull()) msg += "設定錯誤：" + String(doc["settings_error"].as<const char*>()) + "\n";
-    const char* keys[] = {"camera", "inference", "telegram", "mcp_photo", "alert"};
-    const char* labels[] = {"拍照", "人物偵測", "Telegram 傳送", "MCP 圖片傳送", "人物警報"};
+    const char* keys[] = {"camera", "telegram", "mcp_photo"};
+    const char* labels[] = {"拍照", "Telegram 傳送", "MCP 圖片傳送"};
     msg += "\n執行紀錄（時間為開機後秒數）：\n";
-    for (unsigned i = 0; i < 5; ++i) {
+    for (unsigned i = 0; i < 3; ++i) {
         JsonObjectConst health = doc["health"][keys[i]];
         msg += String(labels[i]) + "：";
         if (!(health["available"] | false)) { msg += "尚未執行\n"; continue; }
@@ -221,7 +204,7 @@ static String buildStatusMessage(const SchedulerState& state) {
             msg += String(health["last_error"].as<const char*>()) + "\n";
         }
     }
-    return msg + "\n最近偵測：\n" + detectionMessage(doc["detection"].as<JsonObjectConst>());
+    return msg;
 }
 
 static String buildHelpMessage() {
@@ -236,17 +219,11 @@ static String buildHelpMessage() {
         "照片歪了：/camera {\"rotate_cw\":270}，順時針轉 0、90、180 或 270 度，要單獨送\n"
         "/monitor_on、/monitor_off－定期拍照開關\n"
         "/monitor_interval <秒>－監控間隔\n"
-        "/ai_on、/ai_off－定期人物偵測開關\n"
-        "/ai_interval <秒>－偵測間隔\n"
-        "/monitor <JSON>－同時調整開關／間隔，例如 /monitor {\"monitor_enabled\":true,\"ai_interval_sec\":10}\n"
-        "可調 monitor_enabled、ai_enabled、monitor_interval_sec、ai_interval_sec；間隔 3～86400 秒\n"
-        "/detect－立即偵測一次並回傳分數，不自動發警報\n"
-        "/detect_status－查最近結果與時間\n"
-        "/detect_config <JSON>－調門檻與警報冷卻，例如 /detect_config {\"person_min_score\":0.7,\"person_score_margin\":0.2,\"alert_cooldown_sec\":30}\n"
-        "兩個分數 0～1；冷卻 0～86400 秒，0 為關閉\n"
+        "/monitor <JSON>－同時調整開關／間隔，例如 /monitor {\"monitor_enabled\":true,\"monitor_interval_sec\":60}\n"
+        "可調 monitor_enabled、monitor_interval_sec；間隔 3～86400 秒\n"
         "/status－完整狀態、記憶體與錯誤紀錄\n"
         "/start－此說明\n\n"
-        "設定自動保存，重開機也保留開關。控制／拍照／偵測完成後等 3 秒；狀態查詢不受限。";
+        "設定自動保存，重開機也保留開關。控制／拍照完成後等 3 秒；狀態查詢不受限。";
 }
 
 static bool intervalArgument(const String& argument, int& value) {
@@ -276,11 +253,6 @@ static void handleCommand(const String& text, SchedulerState& state) {
     argument.trim();
     if (command == "/start") { sendMessageTelegram(buildHelpMessage()); return; }
     if (command == "/status") { sendMessageTelegram(buildStatusMessage(state)); return; }
-    if (command == "/detect_status") {
-        JsonDocument result;
-        deviceDetectionStatus(result.to<JsonObject>());
-        sendMessageTelegram(detectionMessage(result.as<JsonObjectConst>())); return;
-    }
     if (command == "/live") {
         if (argument.length()) { sendMessageTelegram("❌ /live 不接受參數。"); return; }
         if (!streamEnabled()) {
@@ -288,7 +260,7 @@ static void handleCommand(const String& text, SchedulerState& state) {
             return;
         }
         sendMessageTelegram(String("📹 即時影片（同一個 WiFi 才能開）：\n") + streamViewerUrl() +
-            "\n\n連結含觀看密碼，請勿轉傳。同時只能一個裝置看；觀看時暫停人物偵測與定期拍照。" +
+            "\n\n連結含觀看密碼，請勿轉傳。同時只能一個裝置看；觀看時暫停定期拍照。" +
             (streamActive() ? "\n⚠️ 目前已有裝置正在觀看。" : ""));
         return;
     }
@@ -298,45 +270,33 @@ static void handleCommand(const String& text, SchedulerState& state) {
         args["preset"] = command == "/night" ? "night" : "day";
         configureTelegram("camera", args.as<JsonObjectConst>(), state); return;
     }
-    if (command == "/camera" || command == "/monitor" || command == "/detect_config") {
+    if (command == "/camera" || command == "/monitor") {
         JsonDocument args;
         if (deserializeJson(args, argument, DeserializationOption::NestingLimit(2)) || !args.is<JsonObject>()) {
             sendMessageTelegram("❌ 請提供 JSON 設定物件，輸入 /start 查看範例。"); return;
         }
-        const char* group = command == "/camera" ? "camera" : command == "/monitor" ? "monitor" : "detection";
-        configureTelegram(group, args.as<JsonObjectConst>(), state); return;
+        configureTelegram(command == "/camera" ? "camera" : "monitor", args.as<JsonObjectConst>(), state); return;
     }
-    if (command == "/monitor_on" || command == "/monitor_off" || command == "/ai_on" || command == "/ai_off" ||
-        command == "/monitor_interval" || command == "/ai_interval") {
+    if (command == "/monitor_on" || command == "/monitor_off" || command == "/monitor_interval") {
         JsonDocument args;
-        if (command == "/monitor_interval" || command == "/ai_interval") {
+        if (command == "/monitor_interval") {
             int value;
             if (!intervalArgument(argument, value)) { sendMessageTelegram("❌ 間隔請填 3～86400 的整數秒數。"); return; }
-            args[command == "/monitor_interval" ? "monitor_interval_sec" : "ai_interval_sec"] = value;
+            args["monitor_interval_sec"] = value;
         } else {
             if (argument.length()) { sendMessageTelegram("❌ 此開關指令不接受參數。"); return; }
-            const bool monitor = command == "/monitor_on" || command == "/monitor_off";
-            args[monitor ? "monitor_enabled" : "ai_enabled"] = command == "/monitor_on" || command == "/ai_on";
+            args["monitor_enabled"] = command == "/monitor_on";
         }
         configureTelegram("monitor", args.as<JsonObjectConst>(), state); return;
     }
-    if (command == "/photo" || command == "/detect") {
+    if (command == "/photo") {
         framesize_t resolution = FRAMESIZE_HD;
-        if (command == "/photo" && !deviceResolution(argument.length() ? argument.c_str() : "svga", resolution)) {
+        if (!deviceResolution(argument.length() ? argument.c_str() : "svga", resolution)) {
             sendMessageTelegram("❌ 解析度請填 vga、svga、xga 或 uxga。"); return;
         }
-        if (command == "/detect" && argument.length()) { sendMessageTelegram("❌ /detect 不接受參數。"); return; }
         String error;
         if (!deviceActionReady(error)) { sendMessageTelegram(error); return; }
-        if (command == "/photo") {
-            if (!deviceSendPhoto(resolution, "📷 手動拍照（從 Telegram 下指令）", error)) sendMessageTelegram("❌ " + error);
-        } else if (!deviceDetect(error) && streamActive()) {
-            sendMessageTelegram("❌ " + error);  // No new result: do not show the previous one.
-        } else {
-            JsonDocument result;
-            deviceDetectionStatus(result.to<JsonObject>());
-            sendMessageTelegram(detectionMessage(result.as<JsonObjectConst>()));
-        }
+        if (!deviceSendPhoto(resolution, "📷 手動拍照（從 Telegram 下指令）", error)) sendMessageTelegram("❌ " + error);
         deviceActionDone(); return;
     }
     sendMessageTelegram("❓ 未知指令，請輸入 /start 查看可用指令。");

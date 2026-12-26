@@ -21,28 +21,12 @@ static bool hostTelegramCommands=true;
 #undef TELEGRAM_COMMANDS
 #define TELEGRAM_COMMANDS hostTelegramCommands
 #include "../../src/device_identity.cpp"
-#include "../../src/gray_image.cpp"
 #include "../../src/camera.cpp"
 #include "../../src/device_control.cpp"
 #include "../../src/telegram.cpp"
 #include "../../src/mcp_server.cpp"
 #include "../../src/scheduler.cpp"
 #include "../../src/stream_logic.cpp"
-
-static PersonDetectionResult nextDetection;
-static float calledMinimum=0,calledMargin=0;
-static int inferenceCalls=0;
-static int onlyFirstHits=0;  // >0: this many hits, then "no person"
-PersonDetectionResult runPersonDetection(float minimum,float margin) {
-    ++inferenceCalls; calledMinimum=minimum; calledMargin=margin;
-    delay(nextDetection.durationMs);
-    if(onlyFirstHits>0 && --onlyFirstHits==0) {
-        const PersonDetectionResult hit=nextDetection;
-        nextDetection={true,false,0.46f,0.54f,5600,"","no person"};
-        return hit;
-    }
-    return nextDetection;
-}
 
 static sensor_t sensor;
 static camera_config_t config;
@@ -66,22 +50,18 @@ esp_err_t esp_camera_deinit() { return ESP_OK; }
 camera_fb_t* esp_camera_fb_get() {
     ++getCount;
     if(failCapture) { ++failedGetCount; return nullptr; }
-    const bool gray=config.pixel_format==PIXFORMAT_GRAYSCALE;
-    size_t width=96,height=96;
-    if(!gray) {
-        if(sensor.status.framesize==FRAMESIZE_UXGA) { width=1600; height=1200; }
-        else if(sensor.status.framesize==FRAMESIZE_XGA) { width=1024; height=768; }
-        else if(sensor.status.framesize==FRAMESIZE_VGA) { width=640; height=480; }
-        else if(sensor.status.framesize==FRAMESIZE_HD) { width=1280; height=720; }
-        else if(sensor.status.framesize==FRAMESIZE_CIF) { width=400; height=296; }
-        else if(sensor.status.framesize==FRAMESIZE_HVGA) { width=480; height=320; }
-        else if(sensor.status.framesize==FRAMESIZE_QVGA) { width=320; height=240; }
-        else { width=800; height=600; }
-    }
-    if(!gray) { mockJpegWidth=width; mockJpegHeight=height; }
-    const bool broken=!gray && corruptFrames>0;
+    size_t width=800,height=600;
+    if(sensor.status.framesize==FRAMESIZE_UXGA) { width=1600; height=1200; }
+    else if(sensor.status.framesize==FRAMESIZE_XGA) { width=1024; height=768; }
+    else if(sensor.status.framesize==FRAMESIZE_VGA) { width=640; height=480; }
+    else if(sensor.status.framesize==FRAMESIZE_HD) { width=1280; height=720; }
+    else if(sensor.status.framesize==FRAMESIZE_CIF) { width=400; height=296; }
+    else if(sensor.status.framesize==FRAMESIZE_HVGA) { width=480; height=320; }
+    else if(sensor.status.framesize==FRAMESIZE_QVGA) { width=320; height=240; }
+    mockJpegWidth=width; mockJpegHeight=height;
+    const bool broken=corruptFrames>0;
     if(broken) --corruptFrames;
-    frame={gray?pixels:(broken?brokenJpeg:jpegBytes),gray?sizeof(pixels):size_t(1541),width,height,
+    frame={broken?brokenJpeg:jpegBytes,size_t(1541),width,height,
            badFormat?PIXFORMAT_GRAYSCALE:config.pixel_format};
     return &frame;
 }
@@ -138,13 +118,9 @@ static void testCamera() {
     alternatingJpegLight=false; failJpegDecode=true;
     assert(cameraSetSettings(tuned)); assert(!capturePhoto(FRAMESIZE_SVGA));
     failJpegDecode=false;
-    uint8_t gray[96*96];
-    assert(captureGray96(gray,sizeof(gray)));
-    const int grayInit=initCount;
-    assert(captureGray96(gray,sizeof(gray)) && initCount==grayInit);
-    assert(registers["ae_level"]==-1 && gray[177]==uint8_t(177));
+    cameraSleep(); const int sleptInit=initCount;
     fb=capturePhoto(FRAMESIZE_UXGA); assert(fb && fb->width==1600); esp_camera_fb_return(fb);
-    assert(registers["ae_level"]==-1 && initCount==grayInit+1);
+    assert(registers["ae_level"]==-1 && initCount==sleptInit+1);
     tuned.jpegQuality=7; assert(!cameraSetSettings(tuned));
     tuned=cameraSettings(); tuned.gainCeiling=7; assert(!cameraSetSettings(tuned));
     tuned=cameraSettings(); tuned.brightness=1;
@@ -155,15 +131,13 @@ static void testCamera() {
     failResize=true; assert(!capturePhoto(FRAMESIZE_UXGA)); failResize=false;
     failCapture=true;
     assert(!capturePhoto(FRAMESIZE_SVGA));
-    assert(!captureGray96(gray,sizeof(gray)));
     failCapture=false;
     assert(getCount==returnCount+failedGetCount); // Every successfully acquired frame was returned.
-    assert(!captureGray96(gray,12));
     assert(!capturePhoto(FRAMESIZE_96X96));
     esp_camera_deinit(); g_cameraReady=false; hasPsram=false;
     fb=capturePhoto(FRAMESIZE_UXGA); assert(fb && sensor.status.framesize==FRAMESIZE_CIF); esp_camera_fb_return(fb);
     hasPsram=true; g_cameraReady=false; assert(cameraInit());
-    std::cout<<"camera: auto controls, lazy modes, fresh frames, rollback and PSRAM fallback passed\n";
+    std::cout<<"camera: auto controls, wake from sleep, fresh frames, rollback and PSRAM fallback passed\n";
 }
 
 static SchedulerState state;
@@ -176,9 +150,6 @@ static bool configure(const char* group,const std::string& json,String& error) {
 }
 static std::string jsonText(const JsonDocument& value) {
     std::string text; serializeJson(value,text); return text;
-}
-static void goodDetection() {
-    nextDetection={true,true,0.85f,0.15f,5600,"","person=0.85 no_person=0.15"};
 }
 static void testSharedControl() {
     preferencesData.clear();
@@ -193,44 +164,34 @@ static void testSharedControl() {
     assert(configure("monitor","{\"monitor_enabled\":false}",error));
     assert(snapshot()["settings_persisted"]==true && preferencesWrites>0);
     assert(configure("camera","{\"brightness\":2,\"contrast\":-1,\"exposure_level\":1,\"jpeg_quality\":12}",error));
-    assert(configure("monitor","{\"monitor_enabled\":true,\"ai_enabled\":true,\"monitor_interval_sec\":31,\"ai_interval_sec\":23}",error));
-    assert(configure("detection","{\"person_min_score\":0.8,\"person_score_margin\":0.3,\"alert_cooldown_sec\":60}",error));
+    assert(configure("monitor","{\"monitor_enabled\":true,\"monitor_interval_sec\":31}",error));
     const auto saved=preferencesData;
     assert(saved.size()==1 && saved.begin()->second.size()<=1024);
     const size_t savedWrites=preferencesWrites;
-    assert(configure("detection","{\"person_min_score\":0.8}",error));
+    assert(configure("monitor","{\"monitor_interval_sec\":31}",error));
     assert(preferencesWrites==savedWrites); // An unchanged command must not wear NVS.
     state=SchedulerState{};
     CameraSettings neutral; assert(cameraSetSettings(neutral));
     assert(deviceControlInit(state));
-    assert(state.monitorEnabled && state.aiEnabled && state.monitorIntervalSec==31 && state.aiIntervalSec==23);
+    assert(state.monitorEnabled && state.monitorIntervalSec==31);
     assert(cameraSettings().brightness==2 && cameraSettings().contrast==-1 && cameraSettings().jpegQuality==12);
     auto restored=snapshot();
-    assert(restored["person_min_score"].as<float>()==0.8f && restored["person_score_margin"].as<float>()==0.3f);
-    assert(restored["alert_cooldown_sec"]==60 && restored["settings_persisted"]==true);
+    assert(restored["settings_persisted"]==true);
     const std::string before=jsonText(restored);
     for(const auto& invalid:std::vector<std::pair<const char*,std::string>>{
         {"camera","{\"brightness\":1,\"jpeg_quality\":7}"},{"camera","{\"gain_ceiling\":true}"},
-        {"monitor","{\"monitor_enabled\":false,\"ai_interval_sec\":2}"},{"monitor","{\"ai_enabled\":1}"},
-        {"detection","{\"person_min_score\":true}"},{"detection","{\"person_min_score\":1.1}"},
-        {"detection","{\"person_score_margin\":-0.1}"},{"detection","{\"alert_cooldown_sec\":1.5}"},
-        {"detection","{\"alert_cooldown_sec\":86401}"},{"detection","{}"},{"detection","{\"typo\":0}"}}) {
+        {"monitor","{\"monitor_enabled\":false,\"monitor_interval_sec\":2}"},{"monitor","{\"monitor_enabled\":1}"},
+        {"monitor","{\"monitor_interval_sec\":1.5}"},{"monitor","{\"monitor_interval_sec\":86401}"},{"monitor","{}"},
+        {"monitor","{\"ai_enabled\":true}"},{"detection","{\"person_min_score\":0.8}"}}) {
         assert(!configure(invalid.first,invalid.second,error));
         assert(preferencesData==saved && state.monitorEnabled && cameraSettings().brightness==2);
     }
     assert(jsonText(snapshot())==before);
-    JsonDocument nonfinite;
-    nonfinite["person_min_score"]=std::numeric_limits<float>::infinity();
-    assert(!deviceConfigure("detection",nonfinite.as<JsonObjectConst>(),state,error));
-    nonfinite["person_min_score"]=std::numeric_limits<float>::quiet_NaN();
-    assert(!deviceConfigure("detection",nonfinite.as<JsonObjectConst>(),state,error));
     preferencesFailSave=true;
-    assert(!configure("monitor","{\"monitor_enabled\":false,\"ai_interval_sec\":44}",error));
-    assert(state.monitorEnabled && state.aiIntervalSec==23 && preferencesData==saved);
+    assert(!configure("monitor","{\"monitor_enabled\":false,\"monitor_interval_sec\":44}",error));
+    assert(state.monitorEnabled && state.monitorIntervalSec==31 && preferencesData==saved);
     assert(!configure("camera","{\"brightness\":-2}",error));
     assert(cameraSettings().brightness==2 && preferencesData==saved);
-    assert(!configure("detection","{\"person_min_score\":0.1}",error));
-    assert(snapshot()["person_min_score"].as<float>()==0.8f);
     preferencesFailSave=false;
     failRegister=true;
     assert(!configure("camera","{\"brightness\":-2}",error));
@@ -248,20 +209,6 @@ static void testSharedControl() {
     preferencesFailOpen=true; assert(!deviceControlInit(state));
     assert(!configure("monitor","{\"monitor_enabled\":true}",error));
     preferencesFailOpen=false; assert(deviceControlInit(state));
-    goodDetection();
-    assert(deviceDetect(error));
-    assert(calledMinimum==0.8f && calledMargin==0.3f);
-    JsonDocument detection; deviceDetectionStatus(detection.to<JsonObject>());
-    assert(detection["available"]==true && detection["success"]==true);
-    nextDetection.success=false; nextDetection.error="model invocation failed";
-    assert(!deviceDetect(error));
-    detection.clear(); deviceDetectionStatus(detection.to<JsonObject>());
-    assert(detection["available"]==true && detection["success"]==false);
-    assert(detection["person_detected"].isNull());
-    assert(snapshot()["health"]["inference"]["success"]==false);
-    const auto beforeFailedInference=telegramRequests.size();
-    deviceRunScheduledAI(); assert(telegramRequests.size()==beforeFailedInference);
-    goodDetection();
     auto fb=deviceCapture(FRAMESIZE_SVGA); assert(fb); esp_camera_fb_return(fb);
     assert(snapshot()["health"]["camera"]["success"]==true);
     failCapture=true; assert(!deviceCapture(FRAMESIZE_SVGA)); failCapture=false;
@@ -282,22 +229,8 @@ static void testSharedControl() {
     assert(!deviceSendPhoto(FRAMESIZE_SVGA,"cannot write",error));
     assert(millis()-writeStarted>=10000);
     telegramWriteLimit=73;
-    const auto sends=telegramRequests.size();
-    deviceRunScheduledAI();
-    assert(telegramRequests.size()==sends+1);
-    deviceRunScheduledAI(); assert(telegramRequests.size()==sends+1);
-    delay(60000); deviceRunScheduledAI(); assert(telegramRequests.size()==sends+2);
-    assert(configure("detection","{\"alert_cooldown_sec\":0}",error));
-    telegramConnectSuccess=false;
-    deviceRunScheduledAI();
-    assert(snapshot()["health"]["alert"]["success"]==false);
-    assert(snapshot()["alert_cooldown_remaining_sec"]==0 && snapshot()["alert_retry_remaining_sec"].as<int>()>0);
-    const auto captureBeforeRetry=getCount;
-    deviceRunScheduledAI(); assert(getCount==captureBeforeRetry);
-    telegramConnectSuccess=true; delay(30000);
-    deviceRunScheduledAI(); assert(snapshot()["health"]["alert"]["success"]==true);
-    assert(configure("monitor","{\"monitor_enabled\":false,\"ai_enabled\":false}",error));
-    std::cout<<"shared control: validated atomic settings, NVS reboot/failure, health, detection and runtime alert cooldown passed\n";
+    assert(configure("monitor","{\"monitor_enabled\":false}",error));
+    std::cout<<"shared control: validated atomic settings, NVS reboot/failure, and health passed\n";
 }
 
 static std::string mcpExchange(const std::string& body,const std::string& extra="",
@@ -399,16 +332,19 @@ static void testMcp() {
     }
     const auto notification=mcpExchange("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}");
     assert(notification.find("HTTP/1.1 202 ")==0 && notification.back()=='\n');
-    assert(payload(mcpExchange("{\"jsonrpc\":\"2.0\",\"id\":\"list\",\"method\":\"tools/list\"}"))["result"]["tools"].size()==9);
+    assert(payload(mcpExchange("{\"jsonrpc\":\"2.0\",\"id\":\"list\",\"method\":\"tools/list\"}"))["result"]["tools"].size()==6);
     assert(payload(mcpExchange(status))["result"]["structuredContent"]["automatic_exposure"]==true);
     for(const std::string args:{"{\"jpeg_quality\":7}","{\"gain_ceiling\":7}","{\"manual_exposure\":1201}","{\"manual_exposure\":-1}","{\"preset\":\"dusk\"}","{\"preset\":1}","{\"brightness\":true}","{\"contrast\":1.5}","{\"typo\":0}","{}","[]","null"})
         assert(payload(mcpExchange(call("camera_configure",args)))["error"]["code"]==-32602);
-    for(const std::string args:{"{\"ai_interval_sec\":2}","{\"monitor_interval_sec\":86401}","{\"ai_enabled\":1}"})
+    for(const std::string args:{"{\"monitor_interval_sec\":2}","{\"monitor_interval_sec\":86401}","{\"monitor_enabled\":1}","{\"monitor_interval_sec\":\"30\"}","{\"ai_enabled\":true}","{}"})
         assert(payload(mcpExchange(call("monitor_configure",args)))["error"]["code"]==-32602);
-    for(const std::string args:{"{\"person_min_score\":true}","{\"person_min_score\":-0.1}","{\"person_score_margin\":1.01}","{\"alert_cooldown_sec\":86401}","{\"alert_cooldown_sec\":0.5}","{\"person_min_score\":\"0.8\"}","{}"})
-        assert(payload(mcpExchange(call("detection_configure",args)))["error"]["code"]==-32602);
-    assert(payload(mcpExchange(call("monitor_configure","{\"monitor_enabled\":true,\"ai_interval_sec\":86400}")))["result"]["structuredContent"]["monitor_enabled"]==true);
-    assert(state.monitorEnabled && state.aiIntervalSec==86400);
+    // Person detection was removed on request: nothing over MCP may still offer or start it.
+    for(const char* gone:{"detection_run","detection_status","detection_configure"})
+        assert(payload(mcpExchange(call(gone)))["error"]["code"]==-32602);
+    const std::string offered=mcpExchange("{\"jsonrpc\":\"2.0\",\"id\":\"list\",\"method\":\"tools/list\"}")+mcpExchange(status);
+    for(const char* gone:{"detection","person","ai_enabled","alert"}) assert(offered.find(gone)==std::string::npos);
+    assert(payload(mcpExchange(call("monitor_configure","{\"monitor_enabled\":true,\"monitor_interval_sec\":86400}")))["result"]["structuredContent"]["monitor_enabled"]==true);
+    assert(state.monitorEnabled && state.monitorIntervalSec==86400);
     assert(payload(mcpExchange(call("camera_capture")))["result"]["isError"]==true);
     delay(3000);
     assert(payload(mcpExchange(call("camera_configure","{\"brightness\":1}")))["result"]["structuredContent"]["brightness"]==1);
@@ -424,21 +360,8 @@ static void testMcp() {
     delay(3000); failCapture=true;
     assert(payload(mcpExchange(call("camera_capture")))["result"]["isError"]==true); failCapture=false;
     delay(3000);
-    assert(payload(mcpExchange(call("detection_configure","{\"person_min_score\":0.75,\"person_score_margin\":0.25,\"alert_cooldown_sec\":7}")))["result"]["structuredContent"]["alert_cooldown_sec"]==7);
-    delay(3000); goodDetection();
-    auto detected=payload(mcpExchange(call("detection_run")));
-    assert(detected["result"]["structuredContent"]["success"]==true);
-    assert(detected["result"]["structuredContent"]["device_id"]==deviceId());
-    assert(detected["result"]["structuredContent"]["device_name"]==deviceDisplayName());
-    const auto previousInferences=inferenceCalls;
-    assert(payload(mcpExchange(call("detection_status")))["result"]["structuredContent"]["success"]==true);
-    assert(inferenceCalls==previousInferences); // Read-only calls neither run inference nor consume cooldown.
     assert(payload(mcpExchange(call("camera_status")))["result"]["structuredContent"]["free_heap_bytes"]==123456);
-    delay(3000); nextDetection.success=false; nextDetection.error="inference failed";
-    assert(payload(mcpExchange(call("detection_run")))["result"]["isError"]==true);
-    auto failed=payload(mcpExchange(call("detection_status")));
-    assert(failed["result"]["structuredContent"]["success"]==false && failed["result"]["structuredContent"]["person_detected"].isNull());
-    delay(3000); goodDetection();
+    delay(3000);
     const auto beforeSend=telegramRequests.size();
     auto sent=payload(mcpExchange(call("camera_send_telegram","{\"resolution\":\"vga\"}")));
     assert(sent["result"]["isError"]!=true && telegramRequests.size()==beforeSend+1);
@@ -475,30 +398,28 @@ static String telegramCommand(const String& command,bool wait=true,const String&
 static void testTelegram() {
     WiFiClientSecure client; telegramInit(client);
     String error; assert(deviceControlInit(state));
-    assert(configure("monitor","{\"monitor_enabled\":false,\"ai_enabled\":false}",error));
+    assert(configure("monitor","{\"monitor_enabled\":false}",error));
     const auto writes=preferencesWrites;
     assert(telegramCommand("/monitor_on",true,"unauthorized").empty());
     assert(preferencesWrites==writes && !state.monitorEnabled);
     auto help=telegramCommand("/start");
     assert(help.startsWith(deviceTag().c_str()));
-    for(const char* command:{"/photo","/camera","/monitor","/detect","/detect_status","/detect_config","/ai_on","/ai_off","/monitor_interval","/status"})
+    for(const char* command:{"/photo","/camera","/monitor_on","/monitor_off","/monitor_interval","/status"})
         assert(help.find(command)!=std::string::npos);
+    for(const char* gone:{"/detect","/ai_","偵測","警報"}) assert(help.find(gone)==std::string::npos);
+    for(const char* gone:{"/detect","/detect_status","/detect_config {}","/ai_on","/ai_interval 19"})
+        assert(telegramCommand(gone).find("未知指令")!=std::string::npos);
     telegramCommand("/monitor_on"); assert(state.monitorEnabled);
     telegramCommand("/monitor_off"); assert(!state.monitorEnabled);
-    telegramCommand("/ai_on"); assert(state.aiEnabled);
-    telegramCommand("/ai_off"); assert(!state.aiEnabled);
     telegramCommand("/monitor_interval 34"); assert(state.monitorIntervalSec==34);
-    telegramCommand("/ai_interval 19"); assert(state.aiIntervalSec==19);
     const auto beforeInvalid=preferencesWrites;
-    for(const char* command:{"/monitor_interval 2","/ai_interval 86401","/monitor_interval 10abc","/ai_interval 999999999999999999999999","/monitor_interval_bad 20","/detect_config {\"person_min_score\":true}","/camera {\"brightness\":1,\"jpeg_quality\":7}"})
+    for(const char* command:{"/monitor_interval 2","/monitor_interval 86401","/monitor_interval 10abc","/monitor_interval 999999999999999999999999","/monitor_interval_bad 20","/camera {\"brightness\":1,\"jpeg_quality\":7}"})
         telegramCommand(command);
-    assert(preferencesWrites==beforeInvalid && state.monitorIntervalSec==34 && state.aiIntervalSec==19);
+    assert(preferencesWrites==beforeInvalid && state.monitorIntervalSec==34);
     telegramCommand("/camera {\"brightness\":-1,\"saturation\":1,\"gain_ceiling\":4}");
     assert(cameraSettings().brightness==-1 && cameraSettings().saturation==1 && cameraSettings().gainCeiling==4);
-    telegramCommand("/monitor {\"monitor_interval_sec\":36,\"ai_interval_sec\":21}");
-    assert(state.monitorIntervalSec==36 && state.aiIntervalSec==21);
-    telegramCommand("/detect_config {\"person_min_score\":0.9,\"person_score_margin\":0.4,\"alert_cooldown_sec\":25}");
-    assert(snapshot()["alert_cooldown_sec"]==25 && std::abs(snapshot()["person_min_score"].as<float>()-0.9f)<0.00001f);
+    telegramCommand("/monitor {\"monitor_interval_sec\":36}");
+    assert(state.monitorIntervalSec==36);
     assert(payload(mcpExchange(call("camera_status")))["result"]["structuredContent"]["brightness"]==-1);
     delay(3000);
     assert(payload(mcpExchange(call("camera_configure","{\"contrast\":2}")))["result"]["isError"]!=true);
@@ -509,16 +430,9 @@ static void testTelegram() {
     assert(status.find(deviceId())!=std::string::npos);
     assert(status.find(deviceMcpUrl())!=std::string::npos);
     assert(status.find("http://192.168.2.50/mcp")!=std::string::npos);
-    for(const char* key:{"亮度","剩餘記憶體","最低分數","警報冷卻","執行紀錄","最近偵測"})
+    for(const char* key:{"亮度","剩餘記憶體","定期監控","執行紀錄"})
         assert(status.find(key)!=std::string::npos);
-    goodDetection(); telegramCommand("/detect");
-    assert(std::abs(calledMinimum-0.9f)<0.00001f && std::abs(calledMargin-0.4f)<0.00001f);
-    const int runs=inferenceCalls; auto detected=telegramCommand("/detect_status",false);
-    assert(detected.find("有人分數")!=std::string::npos && inferenceCalls==runs);
-    nextDetection.success=false; nextDetection.error="inference failed";
-    assert(telegramCommand("/detect").find("inference failed")!=std::string::npos);
-    auto failed=telegramCommand("/detect_status");
-    assert(failed.find("偵測失敗")!=std::string::npos && failed.find("有人分數")==std::string::npos);
+    for(const char* gone:{"偵測","警報"}) assert(status.find(gone)==std::string::npos);
     for(const char* resolution:{"vga","svga","xga","hd","uxga"}) {
         const auto count=telegramRequests.size();
         telegramCommand(String("/photo ")+resolution);
@@ -536,7 +450,7 @@ static void testTelegram() {
     handleTelegramMessages(state); assert(telegramRequests.size()==count+2);
     assert(telegramReplies.size()==beforeBusyReply+1 && telegramReplies.back().find("Busy")!=std::string::npos);
     delay(3000);
-    telegramPending.push_back({CHAT_ID,"/status"}); telegramPending.push_back({CHAT_ID,"/detect_status"});
+    telegramPending.push_back({CHAT_ID,"/status"}); telegramPending.push_back({CHAT_ID,"/start"});
     const auto beforeBatch=telegramReplies.size();
     handleTelegramMessages(state); assert(telegramReplies.size()==beforeBatch+1);
     handleTelegramMessages(state); assert(telegramReplies.size()==beforeBatch+2);
@@ -548,10 +462,9 @@ static void testTelegram() {
     preferencesFailSave=false;
     state=SchedulerState{}; assert(deviceControlInit(state));
     assert(cameraSettings().brightness==-1 && cameraSettings().contrast==2);
-    assert(state.monitorIntervalSec==36 && state.aiIntervalSec==21 && !state.monitorEnabled && !state.aiEnabled);
-    assert(snapshot()["alert_cooldown_sec"]==25);
+    assert(state.monitorIntervalSec==36 && !state.monitorEnabled);
     for(const auto& reply:telegramReplies) assert(reply.startsWith(deviceTag().c_str()));
-    std::cout<<"Telegram: authorization, all old/new commands, strict arguments, MCP parity, cross-interface cooldown and persisted reboot passed\n";
+    std::cout<<"Telegram: authorization, all commands, removed ones refused, strict arguments, MCP parity, cross-interface cooldown and persisted reboot passed\n";
 }
 
 // User rule: the camera must never show any light (covert placement in a dim room).
@@ -575,8 +488,8 @@ static void testNightCamera() {
     for(int bad:{-1,1201}) { CameraSettings wrong=night; wrong.manualExposure=bad; assert(!cameraSetSettings(wrong)); }
     night.manualExposure=0; assert(cameraSetSettings(night) && registers["exposure_ctrl"]==1);
     assert(cameraSetSettings(CameraSettings()));
-    // Live frames: leave grayscale, use VGA, copy into a reused buffer, return every frame.
-    uint8_t gray[96*96]; assert(captureGray96(gray,sizeof(gray)));
+    // Live frames: wake the sensor, use VGA, copy into a reused buffer, return every frame.
+    cameraSleep();
     const int takesBefore=hostCameraMutex.takes;
     uint8_t* buffer=nullptr; size_t capacity=0,length=0;
     const int gets=getCount, returns=returnCount;
@@ -685,7 +598,7 @@ static void testNightControl() {
     state=SchedulerState{}; assert(cameraSetSettings(CameraSettings())); assert(deviceControlInit(state));
     assert(cameraSettings().manualExposure==600 && cameraSettings().gainCeiling==GAINCEILING_128X);
     JsonDocument stored; assert(!deserializeJson(stored,preferencesData.begin()->second.data(),preferencesData.begin()->second.size()));
-    assert(stored["version"]==2 && stored["camera"].size()==7 && stored["camera"]["preset"].isNull());
+    assert(stored["version"]==3 && stored.size()==3 && stored["monitor"].size()==2 && stored["camera"].size()==7 && stored["camera"]["preset"].isNull());
     assert(configure("camera","{\"preset\":\"day\"}",error) && snapshot()["camera_mode"]=="day");
     assert(cameraSettings().gainCeiling==GAINCEILING_16X && cameraSettings().exposureLevel==1);
     // Boards upgraded from the original firmware keep their saved v1 settings.
@@ -696,24 +609,28 @@ static void testNightControl() {
     state=SchedulerState{}; assert(deviceControlInit(state));
     assert(cameraSettings().brightness==-1 && cameraSettings().gainCeiling==4 && cameraSettings().manualExposure==0);
     assert(state.monitorEnabled && state.monitorIntervalSec==40 && snapshot()["settings_persisted"]==true);
+    // The blob the owner's board had before person detection was removed: every kept setting survives.
+    const std::string v2="{\"version\":2,\"camera\":{\"brightness\":-1,\"contrast\":-1,\"saturation\":0,\"exposure_level\":-2,\"gain_ceiling\":0,\"jpeg_quality\":8,\"manual_exposure\":0},"
+        "\"monitor\":{\"monitor_enabled\":false,\"ai_enabled\":true,\"monitor_interval_sec\":10,\"ai_interval_sec\":10},"
+        "\"detection\":{\"person_min_score\":0.7,\"person_score_margin\":0.2,\"alert_cooldown_sec\":0}}";
+    preferencesData.begin()->second.assign(v2.begin(),v2.end());
+    state=SchedulerState{}; assert(deviceControlInit(state) && !state.monitorEnabled && snapshot()["settings_error"].isNull());
+    const CameraSettings kept=cameraSettings();
+    assert(kept.brightness==-1 && kept.contrast==-1 && kept.exposureLevel==-2 && kept.gainCeiling==0 && kept.jpegQuality==8);
+    assert(configure("monitor","{\"monitor_interval_sec\":60}",error)); // Saved again as v3 without losing anything.
+    state=SchedulerState{}; assert(deviceControlInit(state) && state.monitorIntervalSec==60);
+    assert(cameraSettings().exposureLevel==-2 && cameraSettings().gainCeiling==0 && cameraSettings().brightness==-1);
     for(const std::string& bad:{
-        std::string("{\"version\":3,\"camera\":{},\"monitor\":{},\"detection\":{}}"),
+        std::string("{\"version\":3,\"camera\":{},\"monitor\":{}}"),
+        std::string(v2).replace(v2.find("\"version\":2"),11,"\"version\":3"),        // v3 has no detection group
+        std::string(v2).replace(v2.find("\"version\":2"),11,"\"version\":4"),
         std::string(v1).replace(v1.find("\"version\":1"),11,"\"version\":2"),        // v2 needs 7 camera fields
         std::string(v1).replace(v1.find("\"jpeg_quality\":9"),16,"\"preset\":\"night\"")}) {
         preferencesData.begin()->second.assign(bad.begin(),bad.end());
         assert(!deviceControlInit(state) && snapshot()["settings_error"].as<std::string>().size()>0);
     }
     preferencesData.clear(); state=SchedulerState{}; assert(deviceControlInit(state));
-    // While someone watches live, inference and scheduled alerts pause instead of fighting for the sensor.
-    goodDetection();
-    assert(streamTryAcquire());
-    const int runs=inferenceCalls; const auto sends=telegramRequests.size();
-    assert(!deviceDetect(error) && error.find("即時影片")!=std::string::npos && inferenceCalls==runs);
-    deviceRunScheduledAI(); assert(inferenceCalls==runs && telegramRequests.size()==sends);
-    assert(snapshot()["stream_active"]==true);
-    streamRelease();
-    assert(deviceDetect(error) && inferenceCalls==runs+1);
-    std::cout<<"night control: presets, 128x gain, manual exposure, v1->v2 migration, invalid blobs and stream pause passed\n";
+    std::cout<<"night control: presets, 128x gain, manual exposure, v1 and v2 upgrades and invalid blobs passed\n";
 }
 
 static void testNightInterfaces() {
@@ -734,7 +651,6 @@ static void testNightInterfaces() {
     assert(live.find("目前已有裝置")==std::string::npos);
     assert(streamTryAcquire());
     assert(telegramCommand("/live",false).find("目前已有裝置正在觀看")!=std::string::npos);
-    assert(telegramCommand("/detect").find("即時影片觀看中")!=std::string::npos);
     assert(telegramCommand("/status",false).find("有人正在觀看")!=std::string::npos);
     streamRelease();
     assert(telegramCommand("/live extra",false).find("不接受參數")!=std::string::npos);
@@ -749,7 +665,7 @@ static void testNightInterfaces() {
     auto manual=payload(mcpExchange(call("camera_configure","{\"manual_exposure\":900,\"gain_ceiling\":5}")));
     assert(manual["result"]["structuredContent"]["manual_exposure"]==900 && manual["result"]["structuredContent"]["automatic_exposure"]==false);
     auto tools=payload(mcpExchange("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"));
-    assert(tools["result"]["tools"].size()==9);
+    assert(tools["result"]["tools"].size()==6);
     assert(tools["result"]["tools"][2]["inputSchema"]["properties"]["gain_ceiling"]["maximum"]==6);
     for(const auto& reply:telegramReplies) assert(reply.find("轥")==std::string::npos);
     std::cout<<"night interfaces: Telegram /night /day /live /status, MCP presets and manual exposure passed\n";
@@ -767,8 +683,8 @@ static void testHermesMode() {
     for(int i=0;i<3;++i) { delay(1100); assert(!handleTelegramMessages(state)); }
     assert(telegramPending.size()==1 && telegramReplies.size()==replies);
     telegramPending.clear();
-    sendMessageTelegram("alert still goes out");
-    assert(telegramReplies.size()==replies+1 && telegramReplies.back().find("alert still goes out")!=std::string::npos);
+    sendMessageTelegram("message still goes out");
+    assert(telegramReplies.size()==replies+1 && telegramReplies.back().find("message still goes out")!=std::string::npos);
     const auto kbBefore=telegramKeyboards.size();
     sendMessageWithWebAppTelegram("boot plain", "開啟", "");
     assert(telegramKeyboards.size()==kbBefore); // Empty URL falls back to plain message.
@@ -790,9 +706,9 @@ static void testHermesMode() {
     auto night=payload(mcpExchange(call("camera_configure","{\"preset\":\"night\"}")));
     assert(night["result"]["structuredContent"]["camera_mode"]=="night");
     auto tools=payload(mcpExchange("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}"));
-    assert(tools["result"]["tools"][8]["name"]=="live_view_link" && tools["result"]["tools"][8]["annotations"]["readOnlyHint"]==true);
+    assert(tools["result"]["tools"][5]["name"]=="live_view_link" && tools["result"]["tools"][5]["annotations"]["readOnlyHint"]==true);
     hostTelegramCommands=true;
-    std::cout<<"Hermes mode: shared bot never polled, alerts still sent, live link and presets over MCP passed\n";
+    std::cout<<"Hermes mode: shared bot never polled, messages still sent, live link and presets over MCP passed\n";
 }
 
 // Live-view size: switchable at runtime, saved apart from the settings blob, photos unaffected.
@@ -898,32 +814,6 @@ static void testStreamAdapter() {
 }
 
 static void testUprightImages() {
-    // Rotation helper: a 3x3 and a 4x4 picture against hand-written answers.
-    const uint8_t three[9]={1,2,3,4,5,6,7,8,9};
-    const std::map<int,std::vector<uint8_t>> turned={
-        {0,{1,2,3,4,5,6,7,8,9}},{90,{7,4,1,8,5,2,9,6,3}},{180,{9,8,7,6,5,4,3,2,1}},{270,{3,6,9,2,5,8,1,4,7}}};
-    for(const auto& item:turned) {
-        uint8_t image[9]; memcpy(image,three,9); rotateSquareGray(image,3,item.first);
-        assert(std::vector<uint8_t>(image,image+9)==item.second);
-    }
-    for(int degrees:{90,180,270}) {
-        uint8_t image[16]; for(int i=0;i<16;++i) image[i]=i;
-        rotateSquareGray(image,4,degrees);
-        for(int y=0;y<4;++y) for(int x=0;x<4;++x) {
-            const int dx=degrees==90?3-y:degrees==180?3-x:y, dy=degrees==90?x:degrees==180?3-y:3-x;
-            assert(image[dy*4+dx]==y*4+x);
-        }
-    }
-    // Dim frames are stretched, bright and featureless ones are left alone.
-    std::vector<uint8_t> dim(96*96); for(size_t i=0;i<dim.size();++i) dim[i]=10+i%40;
-    assert(stretchGray(dim.data(),dim.size(),8));
-    assert(*std::max_element(dim.begin(),dim.end())>=215 && *std::min_element(dim.begin(),dim.end())<=16);
-    std::vector<uint8_t> bright(96*96); for(size_t i=0;i<bright.size();++i) bright[i]=i%256;
-    const auto brightBefore=bright; assert(!stretchGray(bright.data(),bright.size(),8) && bright==brightBefore);
-    std::vector<uint8_t> flat(96*96,3); assert(!stretchGray(flat.data(),flat.size(),8) && flat[0]==3);
-    std::vector<uint8_t> noise(96*96); for(size_t i=0;i<noise.size();++i) noise[i]=2+i%5;
-    assert(stretchGray(noise.data(),noise.size(),8) && *std::max_element(noise.begin(),noise.end())<=40); // Gain is capped.
-
     preferencesData.clear(); state=SchedulerState{}; assert(deviceControlInit(state));
     String error;
     assert(snapshot()["rotate_cw"]==0);
@@ -959,14 +849,11 @@ static void testUprightImages() {
         cameraPhotoReturn(fb); *failure=false;
     }
     assert(getCount==returnCount+failedGetCount);
-    // The model sees the same upright view.
-    uint8_t gray[96*96]; assert(captureGray96(gray,sizeof(gray)));
-    assert(gray[95*96+0]==pixels[0] && gray[0]==pixels[95] && gray[95*96+95]==pixels[95*96]);
     // Saved across reboot; damaged values fall back to the configured default.
     state=SchedulerState{}; assert(deviceControlInit(state) && snapshot()["rotate_cw"]==270);
     preferencesData["remote-monitor/rotate_cw"]={'4','5'};
     state=SchedulerState{}; assert(deviceControlInit(state) && snapshot()["rotate_cw"]==0);
-    // Alerts, manual Telegram photos and MCP images all carry the upright copy.
+    // Telegram photos and MCP images all carry the upright copy.
     delay(3000);
     assert(payload(mcpExchange(call("camera_configure","{\"rotate_cw\":270}")))["result"]["structuredContent"]["rotate_cw"]==270);
     delay(3000);
@@ -978,20 +865,8 @@ static void testUprightImages() {
     const std::string uprightJpeg("\xFF\xD8UP!\xFF\xD9",7);
     assert(deviceSendPhoto(FRAMESIZE_VGA,"manual",error) && telegramRequests.back().find(uprightJpeg)!=std::string::npos);
 
-    // One stray hit is checked again and stays silent; two in a row alert with the upright photo.
-    goodDetection(); onlyFirstHits=1;
-    auto sends=telegramRequests.size(); int runs=inferenceCalls;
-    deviceRunScheduledAI();
-    assert(telegramRequests.size()==sends && inferenceCalls==runs+2);
-    onlyFirstHits=0; goodDetection(); runs=inferenceCalls;
-    deviceRunScheduledAI();
-    assert(telegramRequests.size()==sends+1 && inferenceCalls==runs+2);
-    assert(telegramRequests.back().find(uprightJpeg)!=std::string::npos);
-    nextDetection={true,false,0.2f,0.8f,5600,"","no person"}; runs=inferenceCalls;
-    deviceRunScheduledAI(); assert(inferenceCalls==runs+1); // Empty rooms cost no extra inference.
-    goodDetection();
     assert(configure("camera","{\"rotate_cw\":0}",error));
-    std::cout<<"upright images: rotation of photos and model input, dim-frame stretch, fallback and two-frame alert confirmation passed\n";
+    std::cout<<"upright images: rotation of photos, saved angle and fallback passed\n";
 }
 
 static void testWeakLinkUpload() {
@@ -1046,10 +921,11 @@ static void testCoolingAndRF() {
 }
 
 int main(int argc,char** argv) {
-    testLightsOff();
+    const bool bridge=argc>1 && std::string(argv[1])=="--bridge";
+    if(!bridge) testLightsOff();  // the bridge may print nothing but JSON
     setupSensor();
-    if(argc>1 && std::string(argv[1])=="--bridge") {
-        cameraInit(); assert(deviceControlInit(state)); goodDetection(); mcpInit();
+    if(bridge) {
+        cameraInit(); assert(deviceControlInit(state)); mcpInit();
         std::string line;
         while(std::getline(std::cin,line)) {
             delay(3000);

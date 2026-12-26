@@ -37,7 +37,7 @@ async def check(url):
                 tools = await session.list_tools()
                 assert {t.name for t in tools.tools} == {
                     "camera_status", "camera_capture", "camera_configure", "monitor_configure",
-                    "detection_run", "detection_status", "detection_configure", "camera_send_telegram",
+                    "camera_send_telegram", "live_view_link",
                 }
                 status = await session.call_tool("camera_status", {})
                 assert not status.is_error and status.structured_content["automatic_exposure"]
@@ -47,27 +47,16 @@ async def check(url):
                 assert status.structured_content["hostname"] == f"{HOSTNAME}.local"
                 assert status.structured_content["mcp_enabled"] and status.structured_content["mdns_ready"]
                 assert status.structured_content["mcp_url"] == f"http://{HOSTNAME}.local/mcp"
-                assert not status.structured_content["detection"]["available"]
                 changed = await session.call_tool("camera_configure", {"exposure_level": -1})
                 assert not changed.is_error and changed.structured_content["exposure_level"] == -1
                 monitor = await session.call_tool("monitor_configure", {"monitor_enabled": True, "monitor_interval_sec": 30})
                 assert not monitor.is_error and monitor.structured_content["monitor_enabled"]
                 assert monitor.structured_content["settings_persisted"]
-                config = await session.call_tool("detection_configure", {
-                    "person_min_score": 0.8, "person_score_margin": 0.3, "alert_cooldown_sec": 45,
-                })
-                assert not config.is_error and config.structured_content["alert_cooldown_sec"] == 45
-                detected = await session.call_tool("detection_run", {})
-                assert not detected.is_error and detected.structured_content["success"]
-                assert detected.structured_content["person_detected"]
-                assert detected.structured_content["device_id"] == DEVICE_ID
-                recent = await session.call_tool("detection_status", {})
-                assert not recent.is_error and recent.structured_content == detected.structured_content
                 photo = await session.call_tool("camera_capture", {"resolution": "uxga"})
                 assert not photo.is_error and photo.content[0].type == "image"
                 assert photo.structured_content["device_id"] == DEVICE_ID
                 assert photo.structured_content["device_name"] == HOSTNAME
-                assert base64.b64decode(photo.content[0].data) == bytes(i % 256 for i in range(1541))
+                assert base64.b64decode(photo.content[0].data) == b"\xff\xd8" + bytes(i * 7 % 256 for i in range(2, 1539)) + b"\xff\xd9"
                 delivery = await session.call_tool("camera_send_telegram", {"resolution": "vga"})
                 assert not delivery.is_error and delivery.structured_content["sent_to_telegram"]
                 assert delivery.structured_content["device_id"] == DEVICE_ID
@@ -75,7 +64,7 @@ async def check(url):
                 assert delivered_status.structured_content["health"]["telegram"]["success"]
                 off = await session.call_tool("monitor_configure", {"monitor_enabled": False})
                 assert not off.is_error and not off.structured_content["monitor_enabled"]
-                print("Official MCP SDK: initialize, all 9 tools, persisted settings, scores, health, Telegram delivery and full image round-trip passed")
+                print("Official MCP SDK: initialize, all 6 tools, persisted settings, health, Telegram delivery and full image round-trip passed")
 
 
 def main():
