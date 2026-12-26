@@ -58,6 +58,7 @@ String settingsError;
 Settings active;
 Health cameraHealth, telegramHealth, inferenceHealth, mcpPhotoHealth, alertHealth;
 PersonDetectionResult latest;
+SceneMemory usualViews;
 bool detectionAvailable = false;
 unsigned long detectionCompleted = 0;
 unsigned long lastAction = 0;
@@ -255,7 +256,10 @@ Settings current(const SchedulerState& state) {
 
 void applyScheduler(const Settings& value, SchedulerState& state) {
     if (state.monitorEnabled != value.monitorEnabled) state.lastMonitorTime = millis();
-    if (state.aiEnabled != value.aiEnabled) state.lastAITime = millis();
+    if (state.aiEnabled != value.aiEnabled) {
+        state.lastAITime = millis();
+        usualViews.clear();  // the camera may have been moved meanwhile
+    }
     state.monitorEnabled = value.monitorEnabled;
     state.aiEnabled = value.aiEnabled;
     state.monitorIntervalSec = value.monitorInterval;
@@ -469,6 +473,8 @@ void deviceDetectionStatus(JsonObject data) {
     data["duration_ms"] = nullptr;
     data["completed_uptime_sec"] = nullptr;
     data["error"] = nullptr;
+    data["too_dark"] = nullptr;
+    data["scene_changed"] = nullptr;
     if (!detectionAvailable) return;
     data["success"] = latest.success;
     data["duration_ms"] = latest.durationMs;
@@ -477,6 +483,9 @@ void deviceDetectionStatus(JsonObject data) {
         data["error"] = latest.error;
         return;
     }
+    data["too_dark"] = latest.tooDark;
+    if (latest.tooDark) return;  // no verdict: "nobody" would be a guess
+    if (!usualViews.empty()) data["scene_changed"] = usualViews.changed(latest.scene);
     data["person_detected"] = latest.personDetected;
     data["person_score"] = latest.personScore;
     data["no_person_score"] = latest.noPersonScore;
@@ -607,8 +616,17 @@ void deviceRunScheduledAI() {
         Serial.printf("Local AI failed: %s\n", error.c_str());
         return;
     }
+    if (latest.tooDark) {
+        Serial.println("Local AI: too dark to judge");
+        return;
+    }
+    const bool changed = usualViews.observe(latest.scene);
     if (!latest.personDetected) {
         Serial.println("Local AI: No person detected");
+        return;
+    }
+    if (!changed) {
+        Serial.println("Person-like shape in an unchanged view; no alert");
         return;
     }
     if (remaining(lastAlertSuccess, static_cast<unsigned long>(active.cooldown) * 1000UL,
@@ -617,7 +635,7 @@ void deviceRunScheduledAI() {
         return;
     }
     for (int hits = 1; hits < kAlertConfirmations; ++hits) {
-        if (!deviceDetect(error) || !latest.personDetected) {
+        if (!deviceDetect(error) || !latest.personDetected || !usualViews.changed(latest.scene)) {
             Serial.println("Person not confirmed by the next frame; no alert");
             return;
         }

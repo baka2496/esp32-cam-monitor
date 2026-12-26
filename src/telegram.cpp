@@ -166,7 +166,10 @@ static String detectionMessage(JsonObjectConst result) {
     if (!(result["available"] | false)) return "尚無偵測紀錄\n";
     String msg = "完成時間：開機後 " + String(result["completed_uptime_sec"].as<unsigned long>()) + " 秒\n";
     if (!(result["success"] | false)) return msg + "❌ 偵測失敗：" + String(result["error"] | "未知錯誤") + "\n";
-    msg += (result["person_detected"] | false) ? "👤 結果：有人\n" : "結果：沒有人\n";
+    if (result["too_dark"] | false) return msg + "🌑 結果：太暗，無法判斷\n";
+    const bool person = result["person_detected"] | false;
+    msg += person ? "👤 結果：有人\n" : "結果：沒有人\n";
+    if (person && !(result["scene_changed"] | true)) msg += "（畫面跟平常一樣，不會發通知）\n";
     msg += "有人分數：" + String(result["person_score"].as<float>(), 3);
     msg += "；無人分數：" + String(result["no_person_score"].as<float>(), 3);
     return msg + "\n耗時：" + String(result["duration_ms"].as<unsigned long>()) + " ms\n";

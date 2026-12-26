@@ -32,10 +32,19 @@ static bool hostTelegramCommands=true;
 static PersonDetectionResult nextDetection;
 static float calledMinimum=0,calledMargin=0;
 static int inferenceCalls=0;
+static bool leavesAfterFirstLook=false;
 static int onlyFirstHits=0;  // >0: this many hits, then "no person"
+static int personStep=-1;  // >=0: someone is in view and has moved since the last look
+static void usualView(uint8_t* cells) { for(int i=0;i<kSceneCells;++i) cells[i]=40+i%50; }
+static void viewWithPerson(uint8_t* cells,int step) {
+    usualView(cells);
+    for(int y=3;y<9;++y) for(int x=0;x<2;++x) cells[y*kSceneGrid+(step*3+x)%kSceneGrid]=200;
+}
 PersonDetectionResult runPersonDetection(float minimum,float margin) {
+    if(personStep>=0) viewWithPerson(nextDetection.scene,personStep++); else usualView(nextDetection.scene);
     ++inferenceCalls; calledMinimum=minimum; calledMargin=margin;
     delay(nextDetection.durationMs);
+    if(leavesAfterFirstLook) { const auto seen=nextDetection; personStep=-1; return seen; }
     if(onlyFirstHits>0 && --onlyFirstHits==0) {
         const PersonDetectionResult hit=nextDetection;
         nextDetection={true,false,0.46f,0.54f,5600,"","no person"};
@@ -179,6 +188,11 @@ static std::string jsonText(const JsonDocument& value) {
 }
 static void goodDetection() {
     nextDetection={true,true,0.85f,0.15f,5600,"","person=0.85 no_person=0.15"};
+    personStep=0;
+}
+static void emptyRoom() {
+    nextDetection={true,false,0.2f,0.8f,5600,"","no person"};
+    personStep=-1;
 }
 static void testSharedControl() {
     preferencesData.clear();
@@ -283,7 +297,8 @@ static void testSharedControl() {
     assert(millis()-writeStarted>=10000);
     telegramWriteLimit=73;
     const auto sends=telegramRequests.size();
-    deviceRunScheduledAI();
+    emptyRoom(); deviceRunScheduledAI(); assert(telegramRequests.size()==sends);  // learns the usual view
+    goodDetection(); deviceRunScheduledAI();
     assert(telegramRequests.size()==sends+1);
     deviceRunScheduledAI(); assert(telegramRequests.size()==sends+1);
     delay(60000); deviceRunScheduledAI(); assert(telegramRequests.size()==sends+2);
@@ -897,6 +912,85 @@ static void testStreamAdapter() {
     std::cout<<"stream adapter: shrinks on sustained slowness, grows back, ignores one late frame, no flapping\n";
 }
 
+// 2026-12-26: a dark room with one strip of light, then a lit room with clothes on a rack, kept
+// paging the owner with nobody there. Numbers below follow the real frames.
+static void testFalseAlerts() {
+    const auto pictured=[](auto pixel) {
+        std::vector<uint8_t> image(96*96);
+        for(int y=0;y<96;++y) for(int x=0;x<96;++x) image[y*96+x]=std::max(0,std::min(255,pixel(x,y)));
+        return image;
+    };
+    const auto cellsOf=[](const std::vector<uint8_t>& image) {
+        std::vector<uint8_t> cells(kSceneCells); sceneCells(image.data(),96,cells.data()); return cells;
+    };
+    const auto strip=[](int x,int y) { return y==48&&x>25&&x<45 ? 200 : x>25&&x<45&&y<60 ? 6+(x%3)*7 : 1+(x*7+y*3)%4; };
+    const auto dark=pictured(strip);
+    assert(sceneTooDark(dark.data(),dark.size()) && sceneTooDark(nullptr,0));
+    const auto dim=pictured([](int x,int y) { return 4+(x+y)/4; });  // 0..47: dim, but shapes show
+    assert(!sceneTooDark(dim.data(),dim.size()));
+    const auto room=[](int x,int y) { return x<45&&y<50 ? 12+(x*5+y)%6 : 70+x/2+(x*3+y*5)%7; };
+    const auto lit=pictured(room);
+    assert(!sceneTooDark(lit.data(),lit.size()));
+
+    // Exposure drift and noise are not a change; a person-sized shape is, even in similar tones.
+    const auto usual=cellsOf(lit);
+    for(int percent:{50,70,140}) {
+        const auto view=cellsOf(pictured([&](int x,int y) { return room(x,y)*percent/100+(x*11+y*7)%5; }));
+        assert(sceneChangedCells(view.data(),usual.data())==0);
+    }
+    const auto visitor=[&](int left) {
+        return cellsOf(pictured([&](int x,int y) { return x>=left&&x<left+14&&y>=40&&y<80 ? 45 : room(x,y); }));
+    };
+    assert(sceneChangedCells(visitor(60).data(),usual.data())>=6);
+
+    SceneMemory memory; assert(memory.empty());
+    assert(!memory.observe(usual.data()) && !memory.empty());        // first view is the usual one
+    const auto a=visitor(50),b=visitor(70);
+    for(int i=0;i<10;++i) assert(memory.observe((i%2?a:b).data()));  // someone moving never becomes usual
+    assert(memory.observe(a.data()) && !memory.observe(a.data()));  // a moved chair does, on its third look
+    assert(!memory.changed(usual.data()) && !memory.observe(usual.data()) && !memory.changed(a.data()));
+    for(int percent=100;percent<=160;percent+=4) {  // a sunny patch creeping up stays usual
+        const auto day=cellsOf(pictured([&](int x,int y) { return x>48 ? room(x,y)*percent/100 : room(x,y); }));
+        assert(!memory.observe(day.data()));
+    }
+    for(int left:{0,20,30,80}) { const auto view=visitor(left); for(int i=0;i<3;++i) memory.observe(view.data()); assert(!memory.changed(view.data())); }
+    assert(memory.changed(a.data()));  // only the latest few are kept
+    memory.clear(); assert(memory.empty() && memory.changed(usual.data()));
+
+    preferencesData.clear(); state=SchedulerState{}; assert(deviceControlInit(state));
+    String error; assert(configure("monitor","{\"ai_enabled\":true}",error));
+    assert(configure("detection","{\"alert_cooldown_sec\":0}",error)); delay(60000);
+    const auto sends=telegramRequests.size(); int runs=inferenceCalls;
+    goodDetection(); personStep=-1;  // clothes: "person" every time, nothing moves
+    for(int i=0;i<20;++i) deviceRunScheduledAI();
+    assert(telegramRequests.size()==sends && inferenceCalls==runs+20);
+    JsonDocument result; deviceDetectionStatus(result.to<JsonObject>());
+    assert(result["person_detected"]==true && result["scene_changed"]==false && result["too_dark"]==false);
+    assert(telegramCommand("/detect_status",false).find("不會發通知")!=std::string::npos);
+
+    nextDetection=PersonDetectionResult{}; nextDetection.success=nextDetection.tooDark=true; runs=inferenceCalls;
+    deviceRunScheduledAI(); assert(telegramRequests.size()==sends && inferenceCalls==runs+1);
+    result.clear(); deviceDetectionStatus(result.to<JsonObject>());
+    assert(result["success"]==true && result["too_dark"]==true && result["person_detected"].isNull() &&
+           result["person_score"].isNull() && result["scene_changed"].isNull());
+    assert(snapshot()["health"]["inference"]["success"]==true);
+    const auto text=telegramCommand("/detect_status",false);
+    assert(text.find("太暗")!=std::string::npos && text.find("沒有人")==std::string::npos);
+
+    goodDetection(); deviceRunScheduledAI();  // somebody does walk in front of the clothes
+    assert(telegramRequests.size()==sends+1);
+    result.clear(); deviceDetectionStatus(result.to<JsonObject>()); assert(result["scene_changed"]==true);
+    // Gone again before the second look: the clothes alone must not confirm it.
+    emptyRoom(); deviceRunScheduledAI(); goodDetection();
+    leavesAfterFirstLook=true; deviceRunScheduledAI(); leavesAfterFirstLook=false;
+    assert(telegramRequests.size()==sends+1);
+    // Switching detection on starts from the view of that moment.
+    assert(configure("monitor","{\"ai_enabled\":false}",error)); deviceDetect(error);
+    result.clear(); deviceDetectionStatus(result.to<JsonObject>()); assert(result["scene_changed"].isNull());
+    goodDetection(); emptyRoom();
+    std::cout<<"false alerts: dark room and unchanged view stay silent, a person moving in still alerts passed\n";
+}
+
 static void testUprightImages() {
     // Rotation helper: a 3x3 and a 4x4 picture against hand-written answers.
     const uint8_t three[9]={1,2,3,4,5,6,7,8,9};
@@ -979,6 +1073,7 @@ static void testUprightImages() {
     assert(deviceSendPhoto(FRAMESIZE_VGA,"manual",error) && telegramRequests.back().find(uprightJpeg)!=std::string::npos);
 
     // One stray hit is checked again and stays silent; two in a row alert with the upright photo.
+    emptyRoom(); deviceRunScheduledAI();
     goodDetection(); onlyFirstHits=1;
     auto sends=telegramRequests.size(); int runs=inferenceCalls;
     deviceRunScheduledAI();
@@ -987,7 +1082,7 @@ static void testUprightImages() {
     deviceRunScheduledAI();
     assert(telegramRequests.size()==sends+1 && inferenceCalls==runs+2);
     assert(telegramRequests.back().find(uprightJpeg)!=std::string::npos);
-    nextDetection={true,false,0.2f,0.8f,5600,"","no person"}; runs=inferenceCalls;
+    emptyRoom(); runs=inferenceCalls;
     deviceRunScheduledAI(); assert(inferenceCalls==runs+1); // Empty rooms cost no extra inference.
     goodDetection();
     assert(configure("camera","{\"rotate_cw\":0}",error));
@@ -1066,7 +1161,7 @@ int main(int argc,char** argv) {
         return 0;
     }
     testIdentity(); testCamera(); testSharedControl(); testMcp(); testTelegram();
-    testNightCamera(); testStreamLogic(); testNightControl(); testNightInterfaces(); testHermesMode(); testStreamSize(); testStreamAdapter(); testUprightImages(); testWeakLinkUpload(); testCoolingAndRF();
+    testNightCamera(); testStreamLogic(); testNightControl(); testNightInterfaces(); testHermesMode(); testStreamSize(); testStreamAdapter(); testUprightImages(); testFalseAlerts(); testWeakLinkUpload(); testCoolingAndRF();
     if(const char* path=getenv("DUMP_TELEGRAM")) {
         // Lets a reviewer render the real replies at phone width.
         if(FILE* out=fopen(path,"wb")) {

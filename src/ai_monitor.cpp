@@ -131,33 +131,40 @@ PersonDetectionResult runPersonDetection(float minimum, float margin) {
     PersonDetectionResult result;
     String& debugInfo = result.error;
     const unsigned long started = millis();
-    const auto failed = [&]() {
+    const auto finished = [&]() {
         result.durationMs = millis() - started;
         return result;
     };
     if (!isfinite(minimum) || !isfinite(margin) || minimum < 0 || minimum > 1 ||
         margin < 0 || margin > 1) {
         debugInfo = "偵測門檻無效";
-        return failed();
+        return finished();
     }
     if (!g_modelReady) {
         debugInfo = "模型未初始化";
         Serial.println(debugInfo);
-        return failed();
+        return finished();
     }
     if (input == nullptr || interpreter == nullptr) {
         debugInfo = "interpreter 無效";
-        return failed();
+        return finished();
     }
 
     if (!captureGray96(gray_scratch, sizeof(gray_scratch))) {
         debugInfo = "灰階取像失敗";
         Serial.println(debugInfo);
-        return failed();
+        return finished();
     }
 
     int grayMean = 0, grayMin = 0, grayMax = 0;
     grayStats(gray_scratch, (size_t)kMaxImageSize, grayMean, grayMin, grayMax);
+    if (sceneTooDark(gray_scratch, (size_t)kMaxImageSize)) {
+        Serial.printf("Gray stats: mean=%d min=%d max=%d; too dark to judge\n", grayMean, grayMin, grayMax);
+        result.summary = "too dark to judge";
+        result.success = result.tooDark = true;
+        return finished();
+    }
+    sceneCells(gray_scratch, kNumCols, result.scene);
     const bool stretched = stretchGray(gray_scratch, (size_t)kMaxImageSize, kMaxDimGain);
     Serial.printf("Gray stats: mean=%d min=%d max=%d stretched=%d\n", grayMean, grayMin, grayMax,
                   stretched ? 1 : 0);
@@ -166,7 +173,7 @@ PersonDetectionResult runPersonDetection(float minimum, float margin) {
     if (input->data.raw == nullptr || input->bytes < (size_t)kMaxImageSize) {
         debugInfo = "input tensor buffer 無效";
         Serial.println(debugInfo);
-        return failed();
+        return finished();
     }
     if (input->type == kTfLiteInt8) {
         for (int i = 0; i < kMaxImageSize; i++) {
@@ -177,14 +184,14 @@ PersonDetectionResult runPersonDetection(float minimum, float margin) {
     } else {
         debugInfo = "不支援的 input type";
         Serial.printf("%s: %d\n", debugInfo.c_str(), (int)input->type);
-        return failed();
+        return finished();
     }
 
     int64_t t0 = esp_timer_get_time();
     if (interpreter->Invoke() != kTfLiteOk) {
         debugInfo = "推論 Invoke 失敗";
         Serial.println(debugInfo);
-        return failed();
+        return finished();
     }
     int64_t elapsedMs = (esp_timer_get_time() - t0) / 1000;
 
@@ -192,7 +199,7 @@ PersonDetectionResult runPersonDetection(float minimum, float margin) {
     if (output == nullptr || output->data.raw == nullptr ||
         output->bytes < ((output->type == kTfLiteFloat32) ? 2 * sizeof(float) : 2)) {
         debugInfo = "output tensor 無效";
-        return failed();
+        return finished();
     }
 
     float person_score_f = 0.0f;
@@ -209,7 +216,7 @@ PersonDetectionResult runPersonDetection(float minimum, float margin) {
         out_zp = output->params.zero_point;
         if (!isfinite(out_scale) || out_scale <= 0.0f) {
             debugInfo = "模型輸出比例無效";
-            return failed();
+            return finished();
         }
         const int person = output->type == kTfLiteInt8
             ? output->data.int8[kPersonIndex] : output->data.uint8[kPersonIndex];
@@ -223,14 +230,14 @@ PersonDetectionResult runPersonDetection(float minimum, float margin) {
     } else {
         debugInfo = "不支援的 output type";
         Serial.printf("%s: %d\n", debugInfo.c_str(), (int)output->type);
-        return failed();
+        return finished();
     }
 
     if (!isfinite(person_score_f) || !isfinite(no_person_score_f) ||
         person_score_f < 0 || person_score_f > 1 ||
         no_person_score_f < 0 || no_person_score_f > 1) {
         debugInfo = "模型輸出分數無效";
-        return failed();
+        return finished();
     }
     const bool beatMargin = (person_score_f > (no_person_score_f + margin));
     const bool aboveMin = (person_score_f >= minimum);
@@ -270,8 +277,7 @@ PersonDetectionResult runPersonDetection(float minimum, float margin) {
     result.personDetected = personDetected;
     result.personScore = person_score_f;
     result.noPersonScore = no_person_score_f;
-    result.durationMs = millis() - started;
-    return result;
+    return finished();
 }
 
 bool detectPersonLocal(String& debugInfo) {

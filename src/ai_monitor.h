@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include "esp_camera.h"
+#include "gray_image.h"
 
 // Initialize on-device TFLite person detection model (call once in setup).
 // Returns true on success.
@@ -15,6 +16,9 @@ struct PersonDetectionResult {
     unsigned long durationMs = 0;
     String error;
     String summary;
+    // Too little light to judge: success, but neither "person" nor "nobody".
+    bool tooDark = false;
+    uint8_t scene[kSceneCells] = {};  // this view, for SceneMemory
 };
 
 // A failed capture/inference is distinct from a successful "no person" result.
