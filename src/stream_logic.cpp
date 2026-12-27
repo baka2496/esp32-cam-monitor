@@ -158,7 +158,7 @@ p{font-size:14px;line-height:1.5;color:#bbb;margin:10px 0 0}
 <div class="bar"><h1>即時影片</h1><button id="r" type="button">🔄 重新連線</button></div>
 <img id="v" alt="即時影片畫面">
 <p id="s">連線中…</p>
-<p>同時只能一個裝置觀看；觀看時暫停人物偵測與定期拍照，關掉這個頁面就會恢復。</p>
+<p>同時只能一個裝置觀看；觀看時暫停定期拍照，關掉這個頁面就會恢復。</p>
 </main><script>
 var v=document.getElementById('v'),s=document.getElementById('s'),r=document.getElementById('r'),wd=null;
 function arm(){clearTimeout(wd);wd=setTimeout(function(){if(!v.naturalWidth){s.textContent='連線逾時，自動重連中…';go();}},12000);}

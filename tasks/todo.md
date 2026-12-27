@@ -1,41 +1,36 @@
 # ESP-32-CAM_remote_monitor todo
-最後更新：2026-12-24
+最後更新：2026-12-27
 
 ## 現況（交接）
-- ESP32-CAM（AI-Thinker／OV2640 + PSRAM）韌體：Telegram Bot + 區網 MCP（9 工具；第 9 個 `live_view_link`）+ 板端 TFLite Micro `person_detection`（96×96 灰階 int8）。無雲端 API。指令、工具與設定參數見 README。
-- 建置：**必須** `espressif32@6.12.0`（Arduino 2.x；54.x 會讓 TFLite 編譯失敗）、`huge_app.csv`、上傳埠 COM3。驗證：`pio run` → `pio run -t upload` → Serial 115200 見 `Local person_detection ready`。
+- ESP32-CAM（AI-Thinker／OV2640 + PSRAM）韌體：Telegram Bot + 區網 MCP（6 工具）。無雲端 API。指令、工具與設定參數見 README。
+- 2026-12-27 依使用者要求移除「看到人就通知」（分支 `feat/remove-person-detection`）：模型、AI 排程、`detection_*` 工具、`/detect*`、`/ai_*` 全部拿掉。原因：暗房一道光與掛著的衣褲一直誤報（0.70～0.76）。設定升為 v3，舊設定可讀、畫質與方向保留；**退回舊韌體會用預設值**。修誤報的 PR #24 不合併。未經同意不要加回。
+- 建置：**必須** `espressif32@6.12.0`（Arduino 2.x）、`huge_app.csv`、上傳埠 COM3。驗證：`pio run` → `pio run -t upload` → Serial 115200 見 `Setup complete!`。
 - 2026-10-17 八工具版全數驗證通過（build、WSL host checks、官方 MCP SDK 2.3.0、COM3 燒錄、實機 8 工具、UXGA 拍照、Telegram 送圖、兩次重開機 NVS 恢復）。證據在 `.pio/parity-*.log`、`.pio/device-check/`（私有，不提交）。
 - 2026-12-05 隱蔽夜間版（分支 `feat/night-live-stream`）：開機強制關 GPIO4 閃光燈／GPIO33 紅燈；`/night`／`/day` 預設；增益上限到 128x、`manual_exposure` 0～1200；port 81 MJPEG 即時影片（`STREAM_TOKEN` ≥16、同子網、單一觀看者、觀看時暫停排程與 AI）；NVS 設定 v2（可讀 v1）。host checks 與 `pio run` 通過，**尚未實機燒錄**。
 - 多台命名：依出廠 MAC 產生 `esp32cam-<MAC 12 碼>.local`（本機 COM3 板 `esp32cam-a4f00f75bbe0`）；`DEVICE_NAME` 選填顯示名；舊 `esp32cam.local` 會被 403。
 
 ## 架構
 ```
-/photo, /monitor_*  → capturePhoto(JPEG，需要時才切 format) → Telegram
-/ai_*               → captureGray96（可停留灰階）→ TFLite Invoke
-                    → 達標且 cooldown 未擋 → VGA JPEG 警報
-Telegram / POST /mcp → 認證與驗證 → device_control → 相機／偵測／排程／NVS／結果／health
+/photo, /monitor_*  → capturePhoto(JPEG) → Telegram
+Telegram / POST /mcp → 認證與驗證 → device_control → 相機／排程／NVS／health
 ```
 | 檔案 | 說明 |
 |------|------|
-| `src/main.cpp` | setup/loop、互斥重型任務、cooldown |
+| `src/main.cpp` | setup/loop、互斥重型任務 |
 | `src/scheduler.*` | due + markRunning/Done |
-| `src/camera.*` | JPEG／灰階 lazy 切換、init 連敗重啟 |
-| `src/ai_monitor.*` | TFLite init + 推論 |
-| `src/gray_image.*` | 模型輸入的轉正與暗畫面拉亮（純運算，host checks 直接測） |
+| `src/camera.*` | JPEG 拍照、轉正、閒置休眠、init 連敗重啟 |
 | `src/telegram.*` / `src/mcp_server.*` | Bot 指令；有界 HTTP、JSON-RPC、分段 base64 圖片 |
-| `src/device_control.*` | 兩入口共用設定、NVS 單一版本化 blob、操作、結果、health |
+| `src/device_control.*` | 兩入口共用設定、NVS 單一版本化 blob、操作、health |
 | `src/stream_logic.*` / `src/stream_server.*` | 即時影片：密碼／子網／單一觀看者邏輯；esp_http_server port 81 |
 | `src/device_identity.*` | MAC → hostname、顯示名稱 |
-| `src/config.h` | secrets + 預設門檻（gitignore，不提交） |
+| `src/config.h` | secrets + 預設值（gitignore，不提交） |
 | `test/run_host_checks.py` / `test/check_mcp_sdk.py` | 真實 C++ + 硬體替身、官方 MCP SDK 檢查 |
 
 ## 關鍵決策（仍有效）
-- 人物判定：`person > no_person + 0.20` **且** `person >= 0.70`，排程警報需連續 2 張；monitor／AI 預設各 10 秒（範圍 3～86400），警報冷卻預設 0；可由 Telegram／MCP 改並存 NVS。
-- 排程做完再計時；同 loop 只跑一個重型任務，AI 優先於 monitor。MCP 與 Telegram 串行，兩入口共用 3 秒操作間隔。
-- 相機 lazy format；曝光／增益／白平衡自動，曝光補償 +1（COM3 暗場實拍：0 約 78/255、+1 約 144/255），增益上限 16x，JPEG quality=8。
+- 排程做完再計時；同 loop 只跑一個重型任務。MCP 與 Telegram 串行，兩入口共用 3 秒操作間隔。
+- 曝光／增益／白平衡自動，曝光補償 +1（COM3 暗場實拍：0 約 78/255、+1 約 144/255），增益上限 16x，JPEG quality=8。
 - 切換後以 ROM decoder 1/8 縮圖 RGB 平均等待亮度與色偏收斂（至少 2 秒、最多約 10 秒）；固定等待無效（2／4 秒仍偏暗）。
 - PSRAM JPEG 緩衝依 UXGA 配置；一般拍 SVGA，無 PSRAM 降 CIF。
-- 立即偵測只回結果不發警報；排程警報送成功才起算冷卻，失敗 30 秒後重試。結果與 health 只保留到重開機。
 - MCP：`MCP_AUTH_TOKEN` ≥ 32 字元才啟用；同子網、Host／Origin 白名單、header/body 各 2048 bytes、讀取 1500ms。
 
 ## 待辦
@@ -48,15 +43,14 @@ Telegram / POST /mcp → 認證與驗證 → device_control → 相機／偵測�
 - 2026-12-23 真人站在鏡頭前沒收到通知，查出兩個原因：(1) 相機設定幾乎最暗（亮度 -1、曝光 -2、增益 2x），現場照片平均亮度 15／255；試調亮度 0、對比 0、曝光 +1、增益 128x 後約 90，空房間分數 0.21～0.36；已依使用者要求改回原設定，未經同意不要再調。(2) Wi-Fi -85 dBm 時照片傳不完：舊程式限 10 秒內傳完，17 KB 成功、58 KB 失敗。改為「10 秒沒進展才放棄、最多 60 秒、沒送達再試一次」，傳送時關閉 Wi-Fi 省電，文字通知等回應 1.5→5 秒。
 - 2026-12-23 上述大張照片測試途中板子離線，之後沒有重開就自行恢復連線（離線多久與原因未確認，當時沒接序列埠）。已加：離線滿 5 分鐘重開、主迴圈卡住 300 秒由看門狗重開。
 - 2026-12-24 傳送修正已燒到板子（COM4），設定未變：-82～-86 dBm 下 vga／hd／uxga 共 5 張（10～28 KB）全部送達 Telegram，每張含拍照轉正約 17～28 秒；即時影片每秒 16 張、壞影格 0；無 brownout、無當機。58 KB 的大照片未重現（現在畫面細節少，檔案較小）。
-- [ ] 在原安裝位置確認：真人站在鏡頭前會通知、細節多的大照片（約 58 KB）也送得到、觀察數晚有無誤報與離線。
+- 2026-12-27 移除版已燒到 COM4 板（MAC 核對過）並實測：舊 v2 設定全部保留、重開機後不變；`detection_status` 與 `ai_enabled` 都被拒絕；Telegram 測試照、定期拍照一張、MCP 拍照皆成功；即時影片 35 秒 608 張（每秒 18.5 張、最長停 0.3 秒）。燒錄後沒有收到有人通知（程式已不存在）。未測：真人從 Hermes 下指令。燒錄前板子一度停在下載模式、網路沒回應，燒錄重開後正常，原因未確認（疑插拔 USB 時觸發）。Wi-Fi -81～-88 dBm。
+- [ ] 在原安裝位置確認：細節多的大照片（約 58 KB）也送得到、觀察數晚有無離線。
 - [ ] 實機燒錄夜間版：確認全程無燈、`/night` 暗處畫質、`/live` 手機觀看、延長排線穩定度。
 - [ ] 燒錄後用 `hermes mcp add esp32cam --url http://<IP>/mcp --auth header` 接上 Hermes，並在 Telegram 實測。
 - [ ] 從真人 Telegram 帳號逐條送入所有新指令（目前以真實 router + Bot 替身驗證）。
-- [ ] 實測真人進出辨識準度、戶外與明暗切換環境光線。
 
 ## 已知問題／刻意不處理
-- TinyML 準度有限（遠距／暗處／雜物易誤判）；警報 JPEG ≠ 模型輸入幀；固定對焦。
 - `setInsecure()` 不驗 TLS 憑證（家用簡化）；MCP 為區網預共享金鑰 HTTP，未加密、無 OAuth，勿轉發上網。
-- monitor + AI 皆短間隔時仍會忙碌，同步工作會讓其他請求等待。
+- 固定對焦；定期拍照間隔很短時會忙碌，其他請求要等待。
 - 2026-12-14 曾出現一次鏡頭整面彩色橫條紋（照片與影片都是），軟重開即恢復；連續切換尺寸 30 次、自動模式 6 分鐘都未重現，原因未確認（疑長時間高負載或發熱）。
 - 2026-12-14 下午「整面彩色雜訊」查明是房間太暗（最大曝光全黑、無 brownout、無重開；XCLK 10 MHz 實測更糟）。已加壞影格丟棄重抓。上面那次條紋若再出現，先看序列埠 `bad frames dropped` 與房間亮度。

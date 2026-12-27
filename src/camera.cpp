@@ -1,6 +1,4 @@
 #include "camera.h"
-#include "gray_image.h"
-#include "model_settings.h"
 #include <Arduino.h>
 #include <string.h>
 #include "esp_jpg_decode.h"
@@ -33,7 +31,6 @@ void cameraLightsOff() {
 
 static bool g_cameraReady = false;
 static unsigned long g_lastCameraUseMs = 0;
-static pixformat_t g_currentFormat = PIXFORMAT_JPEG;
 static int g_initFailStreak = 0;
 static CameraSettings g_settings;
 static bool g_settingsChanged = true;
@@ -98,24 +95,12 @@ static void sensorPowerOff() {
     digitalWrite(PWDN_GPIO_NUM, HIGH);
 }
 
-static bool cameraInitWithFormat(pixformat_t format, framesize_t frameSize) {
-    // Already in the requested format: only adjust framesize if possible.
-    if (g_cameraReady && g_currentFormat == format) {
-        if (format == PIXFORMAT_JPEG) {
-            sensor_t* sensor = esp_camera_sensor_get();
-            if (sensor) {
-                return sensor->status.framesize == frameSize ||
-                       sensor->set_framesize(sensor, frameSize) == 0;
-            }
-            return false;
-        }
-        return true;
-    }
-
+static bool cameraInitWithSize(framesize_t frameSize) {
+    // Already running: only the frame size may need to change.
     if (g_cameraReady) {
-        esp_camera_deinit();
-        g_cameraReady = false;
-        delay(50);
+        sensor_t* sensor = esp_camera_sensor_get();
+        return sensor && (sensor->status.framesize == frameSize ||
+                          sensor->set_framesize(sensor, frameSize) == 0);
     }
 
     camera_config_t config = {};
@@ -140,31 +125,24 @@ static bool cameraInitWithFormat(pixformat_t format, framesize_t frameSize) {
     // 16 MHz avoids 20 MHz harmonics landing directly on 2.4GHz Wi-Fi channels 1/6/11
     // (2420/2440/2460 MHz) via long extension ribbons, while cutting sensor heat ~20%.
     config.xclk_freq_hz = 16000000;
-    config.pixel_format = format;
+    config.pixel_format = PIXFORMAT_JPEG;
     // Allocate for the largest allowed JPEG, including later MCP resolution changes.
-    config.frame_size = format == PIXFORMAT_JPEG && psramFound() ? FRAMESIZE_UXGA : frameSize;
+    config.frame_size = psramFound() ? FRAMESIZE_UXGA : frameSize;
     config.grab_mode = CAMERA_GRAB_LATEST;
 
-    if (format == PIXFORMAT_JPEG) {
-        if (psramFound()) {
-            config.jpeg_quality = g_settings.jpegQuality;
-            config.fb_count = 2;
-            config.fb_location = CAMERA_FB_IN_PSRAM;
-        } else {
-            config.jpeg_quality = 12;
-            config.fb_count = 1;
-            config.fb_location = CAMERA_FB_IN_DRAM;
-        }
+    if (psramFound()) {
+        config.jpeg_quality = g_settings.jpegQuality;
+        config.fb_count = 2;
+        config.fb_location = CAMERA_FB_IN_PSRAM;
     } else {
-        // Grayscale / RGB for local inference — keep frame buffer small.
         config.jpeg_quality = 12;
         config.fb_count = 1;
-        config.fb_location = psramFound() ? CAMERA_FB_IN_PSRAM : CAMERA_FB_IN_DRAM;
+        config.fb_location = CAMERA_FB_IN_DRAM;
     }
 
     esp_err_t err = esp_camera_init(&config);
     if (err != ESP_OK) {
-        // Seen when switching between photo and detection: the sensor stops answering, and neither
+        // Seen on the real board: the sensor sometimes stops answering, and neither
         // the driver's own 10 ms power pulse nor a restart revives it. Seconds without power do.
         Serial.printf("Camera not answering (0x%x); power-cycling it\n", err);
         sensorPowerOff();
@@ -172,7 +150,7 @@ static bool cameraInitWithFormat(pixformat_t format, framesize_t frameSize) {
         err = esp_camera_init(&config);
     }
     if (err != ESP_OK) {
-        Serial.printf("Camera init failed (fmt=%d): 0x%x\n", (int)format, err);
+        Serial.printf("Camera init failed: 0x%x\n", err);
         sensorPowerOff();  // stay unpowered until the next attempt
         g_initFailStreak++;
         if (g_initFailStreak >= 5) {
@@ -190,8 +168,7 @@ static bool cameraInitWithFormat(pixformat_t format, framesize_t frameSize) {
     }
     g_cameraReady = true;
     g_lastCameraUseMs = millis();
-    g_currentFormat = format;
-    Serial.printf("Camera ready: format=%d framesize=%d\n", (int)format, (int)frameSize);
+    Serial.printf("Camera ready: framesize=%d\n", (int)frameSize);
     sensor_t* sensor = esp_camera_sensor_get();
     if (sensor->status.framesize != frameSize && sensor->set_framesize(sensor, frameSize) != 0) {
         esp_camera_deinit();
@@ -203,9 +180,8 @@ static bool cameraInitWithFormat(pixformat_t format, framesize_t frameSize) {
 
 bool cameraInit() {
     CameraLock lock;
-    // Default path: JPEG for Telegram / monitor photos.
     framesize_t size = psramFound() ? FRAMESIZE_SVGA : FRAMESIZE_CIF;
-    return cameraInitWithFormat(PIXFORMAT_JPEG, size);
+    return cameraInitWithSize(size);
 }
 
 void cameraSleep() {
@@ -347,7 +323,7 @@ void cameraPhotoReturn(camera_fb_t* frame) {
 }
 
 // The OV2640 cannot turn 90 degrees itself, so decode, rotate and re-encode in PSRAM. If memory
-// runs out the original is returned: a sideways alert photo is better than none.
+// runs out the original is returned: a sideways photo is better than none.
 static camera_fb_t* uprightPhoto(camera_fb_t* frame) {
     if (g_rotationCw == 0) return frame;
     const unsigned long started = millis();
@@ -431,10 +407,10 @@ camera_fb_t* capturePhoto(framesize_t frameSize) {
     if (!psramFound() && frameSize > FRAMESIZE_CIF) frameSize = FRAMESIZE_CIF;
     // Rotating UXGA needs 5.8 MB, more than the whole PSRAM; XGA keeps the same field of view.
     if (g_rotationCw != 0 && frameSize == FRAMESIZE_UXGA) frameSize = FRAMESIZE_XGA;
-    const bool needReinit = !g_cameraReady || g_currentFormat != PIXFORMAT_JPEG;
+    const bool needReinit = !g_cameraReady;
     if (needReinit) {
         if (!cameraInit()) {
-            Serial.println("Failed to enter JPEG camera mode");
+            Serial.println("Failed to start the camera");
             return nullptr;
         }
     }
@@ -507,107 +483,6 @@ camera_fb_t* capturePhoto(framesize_t frameSize) {
     return uprightPhoto(fb);
 }
 
-bool captureGray96(uint8_t* outBuf, size_t outBufLen) {
-    if (!outBuf || outBufLen < (size_t)kMaxImageSize) {
-        Serial.println("captureGray96: invalid buffer");
-        return false;
-    }
-    CameraLock lock;
-
-    const bool needReinit =
-        !g_cameraReady || g_currentFormat != PIXFORMAT_GRAYSCALE;
-
-    // Switch to grayscale only when not already in that mode.
-    // Leave gray mode after capture (lazy restore) so continuous AI avoids thrashing.
-    if (needReinit) {
-        if (!cameraInitWithFormat(PIXFORMAT_GRAYSCALE, FRAMESIZE_96X96)) {
-            Serial.println("Failed to enter grayscale camera mode");
-            return false;
-        }
-    }
-
-    const bool needsSettle = needReinit || g_settingsChanged;
-    const int discardCount = needsSettle ? 20 : 1;
-    const int discardDelayMs = needsSettle ? 100 : 30;
-    const int settleMs = needsSettle ? 100 : 30;
-
-    for (int i = 0; i < discardCount; i++) {
-        camera_fb_t* discard = esp_camera_fb_get();
-        if (!discard) {
-            Serial.println("Grayscale camera warmup failed");
-            return false;
-        }
-        esp_camera_fb_return(discard);
-        delay(discardDelayMs);
-    }
-    delay(settleMs);
-
-    camera_fb_t* fb = esp_camera_fb_get();
-    if (!fb) {
-        Serial.println("Grayscale capture failed");
-        return false;
-    }
-
-    if (fb->format != PIXFORMAT_GRAYSCALE) {
-        Serial.printf("Unexpected pixel format: %d\n", (int)fb->format);
-        esp_camera_fb_return(fb);
-        return false;
-    }
-
-    if (fb->width == kNumCols && fb->height == kNumRows) {
-        size_t n = fb->len < (size_t)kMaxImageSize ? fb->len : (size_t)kMaxImageSize;
-        memcpy(outBuf, fb->buf, n);
-        if (n < (size_t)kMaxImageSize) {
-            memset(outBuf + n, 0, (size_t)kMaxImageSize - n);
-        }
-    } else if (fb->width > kNumCols && fb->height > kNumRows) {
-        // Box-downsample larger grayscale frame to 96x96.
-        for (int y = 0; y < kNumRows; y++) {
-            int y0 = (y * fb->height) / kNumRows;
-            int y1 = ((y + 1) * fb->height) / kNumRows;
-            if (y1 <= y0) y1 = y0 + 1;
-            for (int x = 0; x < kNumCols; x++) {
-                int x0 = (x * fb->width) / kNumCols;
-                int x1 = ((x + 1) * fb->width) / kNumCols;
-                if (x1 <= x0) x1 = x0 + 1;
-                uint32_t sum = 0;
-                int count = 0;
-                for (int sy = y0; sy < y1; sy++) {
-                    for (int sx = x0; sx < x1; sx++) {
-                        sum += fb->buf[sy * fb->width + sx];
-                        count++;
-                    }
-                }
-                outBuf[y * kNumCols + x] = (uint8_t)(sum / (count > 0 ? count : 1));
-            }
-        }
-    } else {
-        int startx = (fb->width - kNumCols) / 2;
-        int starty = (fb->height - kNumRows) / 2;
-        if (startx < 0) startx = 0;
-        if (starty < 0) starty = 0;
-
-        int post = 0;
-        for (int y = 0; y < kNumRows; y++) {
-            for (int x = 0; x < kNumCols; x++) {
-                int srcY = starty + y;
-                int srcX = startx + x;
-                if (srcY >= fb->height) srcY = fb->height - 1;
-                if (srcX >= fb->width) srcX = fb->width - 1;
-                outBuf[post++] = fb->buf[srcY * fb->width + srcX];
-            }
-        }
-    }
-
-    Serial.printf("Gray96 captured: %dx%d len=%u reinit=%d (stay gray until JPEG needed)\n",
-                  fb->width, fb->height, fb->len, needReinit ? 1 : 0);
-    esp_camera_fb_return(fb);
-    rotateSquareGray(outBuf, kNumCols, g_rotationCw);
-    g_settingsChanged = false;
-    // Intentionally do NOT restore JPEG here — capturePhoto()/cameraInit() switch on demand.
-    return true;
-}
-
 static framesize_t g_streamFrameSize = kStreamFrameSize;
 
 framesize_t cameraStreamFrameSize() {
@@ -638,9 +513,7 @@ unsigned long cameraStreamBadFrames() {
 bool cameraStreamFrame(uint8_t*& buffer, size_t& capacity, size_t& length) {
     CameraLock lock;
     const framesize_t size = psramFound() ? g_streamFrameSize : FRAMESIZE_CIF;
-    if (!g_cameraReady || g_currentFormat != PIXFORMAT_JPEG) {
-        if (!cameraInitWithFormat(PIXFORMAT_JPEG, size)) return false;
-    }
+    if (!g_cameraReady && !cameraInitWithSize(size)) return false;
     sensor_t* sensor = esp_camera_sensor_get();
     if (!sensor) return false;
     const bool sizeChanged = sensor->status.framesize != size;

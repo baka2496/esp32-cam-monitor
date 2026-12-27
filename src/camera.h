@@ -58,7 +58,7 @@ struct CameraSettings {
 
 CameraSettings cameraSettings();
 // Clockwise degrees (0/90/180/270) that turn the mounted camera's picture upright. Applies to
-// photos and to the person model's input; the raw live stream is rotated by the viewer side.
+// photos only; the raw live stream is rotated by the viewer side.
 int cameraRotation();
 bool cameraSetRotation(int degreesCw);
 // Give back a frame from capturePhoto(), which may be a rotated copy instead of a driver buffer.
@@ -75,11 +75,5 @@ bool cameraJpegLooksComplete(const uint8_t* data, size_t length);
 // Live frames dropped because they failed cameraJpegLooksComplete, since boot.
 unsigned long cameraStreamBadFrames();
 
-// Capture JPEG at the requested frame size (camera must be in JPEG mode).
+// Capture JPEG at the requested frame size (starts the camera if needed).
 camera_fb_t* capturePhoto(framesize_t frameSize);
-
-// Capture one 96x96 grayscale frame into outBuf (must be kMaxImageSize bytes).
-// Switches to grayscale only if needed; leaves gray mode until JPEG capture needs it
-// (lazy restore) to avoid per-frame deinit/init thrashing.
-// Returns true on success.
-bool captureGray96(uint8_t* outBuf, size_t outBufLen);

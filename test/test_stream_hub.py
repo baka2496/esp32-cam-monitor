@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import tailscale_stream_proxy as hubmod  # noqa: E402
 
 KEY = "test-stream-key-123456"
-PAGE = ("<!DOCTYPE html><html><body>同時只能一個裝置觀看；觀看時暫停人物偵測與定期拍照，"
+PAGE = ("<!DOCTYPE html><html><body>同時只能一個裝置觀看；觀看時暫停定期拍照，"
         "關掉這個頁面就會恢復。</body></html>").encode()
 
 
@@ -166,6 +166,11 @@ class TestStreamHub(unittest.TestCase):
         self.assertNotIn("同時只能一個裝置觀看".encode(), page)
         self.assertTrue(read_all(hub.get(f"/nope?key={KEY}")).startswith(b"HTTP/1.1 404"))
         viewer.close()
+
+    def test_board_notice_is_replaced_for_every_firmware(self) -> None:
+        for paused in ("定期拍照", "人物偵測與定期拍照"):  # current firmware, and boards not reflashed yet
+            page = f"<p>同時只能一個裝置觀看；觀看時暫停{paused}，關掉這個頁面就會恢復。</p>".encode()
+            self.assertEqual(hubmod.BOARD_NOTICE.sub(b"", page), b"<p></p>")
 
     def test_fallback_page_when_board_busy_before_copy(self) -> None:
         board = FakeBoard()

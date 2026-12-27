@@ -36,6 +36,8 @@ except ImportError:  # pragma: no cover - optional on minimal CI runners
     Image = None
 
 BOUNDARY = b"frame"
+# The board's own one-viewer notice; what it says is paused differs between firmware versions.
+BOARD_NOTICE = re.compile("同時只能一個裝置觀看；[^<]*恢復。".encode())
 MAX_FRAME_BYTES = 512 * 1024
 FALLBACK_PAGE = (
     "<!DOCTYPE html><html lang=\"zh-Hant\"><head><meta charset=\"utf-8\">"
@@ -178,8 +180,7 @@ class StreamHub:
         head, _, body = data.partition(b"\r\n\r\n")
         if not head.startswith(b"HTTP/1.1 200") or b"<html" not in body.lower():
             return False
-        page = body.replace("同時只能一個裝置觀看；觀看時暫停人物偵測與定期拍照，關掉這個頁面就會恢復。".encode(),
-                            "可多個裝置同時觀看；關掉分頁 15 秒後監視器自動休眠降溫。".encode())
+        page = BOARD_NOTICE.sub("可多個裝置同時觀看；關掉分頁 15 秒後監視器自動休眠降溫。".encode(), body)
         page = page.replace(
             b"main{max-width:960px;margin:0 auto;padding:12px 16px}",
             b"main{max-width:100%;margin:0 auto;padding:6px 8px}.btns{display:flex;gap:6px}.stage{overflow:auto;max-height:88vh;background:#000;border-radius:6px;-webkit-overflow-scrolling:touch}",
